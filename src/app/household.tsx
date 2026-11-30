@@ -151,13 +151,14 @@ export default function HouseholdScreen() {
     setNotice(null);
     try {
       await task();
-      await utils.households.invalidate();
       if (okText) setNotice({ text: okText });
       return true;
     } catch (e) {
       setNotice({ text: `未完成：${parseError(e)}`, error: true });
       return false;
     } finally {
+      // Refetch on success and failure so the page always reflects server state.
+      await utils.households.invalidate().catch(() => undefined);
       busy.current = false;
     }
   };
@@ -229,10 +230,7 @@ export default function HouseholdScreen() {
     if (!c) return;
     setConfirm(null);
     if (c.kind === "withdraw") {
-      await run(async () => {
-        await withdraw.mutateAsync({ docKey: "privacy_notice" });
-        await withdraw.mutateAsync({ docKey: "service_terms" });
-      }, "已撤回同意，相關推播將停止");
+      await run(() => withdraw.mutateAsync({ docKeys: ["privacy_notice", "service_terms"] }), "已撤回同意，相關推播將停止");
     }
     if (c.kind === "remove") await run(() => revoke.mutateAsync({ targetUserId: c.userId }), `已移除 ${c.name}`);
     if (c.kind === "leave") {

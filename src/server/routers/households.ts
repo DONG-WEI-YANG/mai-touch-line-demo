@@ -254,21 +254,37 @@ export const householdsRouter = router({
     }),
 
   withdrawConsent: residentProcedure
-    .input(z.object({ docKey: joinDocSchema }))
+    .input(
+      z.object({
+        docKeys: z
+          .array(joinDocSchema)
+          .min(1)
+          .max(2)
+          .refine((keys) => new Set(keys).size === keys.length, '文件不可重複'),
+      }),
+    )
     .mutation(({ ctx, input }) => {
       const consent = getConsent();
       const now = Date.now();
-      const version = consent.current(input.docKey, now)?.version;
-      if (!version) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: NOT_PUBLISHED });
-      consent.record({
-        userId: ctx.user.id,
-        docKey: input.docKey,
-        version,
-        action: 'withdraw',
-        actedBy: ctx.user.id,
-        channel: 'web',
-        now,
+      const versions = input.docKeys.map((docKey) => {
+        const version = consent.current(docKey, now)?.version;
+        if (!version) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: NOT_PUBLISHED });
+        return { docKey, version };
       });
+      // All withdraw rows succeed or fail together.
+      getDb().transaction(() => {
+        for (const { docKey, version } of versions) {
+          consent.record({
+            userId: ctx.user.id,
+            docKey,
+            version,
+            action: 'withdraw',
+            actedBy: ctx.user.id,
+            channel: 'web',
+            now,
+          });
+        }
+      })();
       return consent.status(ctx.user.id, now);
     }),
 

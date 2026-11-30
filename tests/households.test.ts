@@ -405,11 +405,35 @@ describe('householdsRouter', () => {
   it('withdrawConsent appends a web withdraw row and flips status', async () => {
     const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
     await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
-    const st = await callerFor('resident', 2).withdrawConsent({ docKey: 'privacy_notice' });
+    const st = await callerFor('resident', 2).withdrawConsent({ docKeys: ['privacy_notice'] });
     expect(st.find((s) => s.docKey === 'privacy_notice')).toMatchObject({ withdrawn: true, upToDate: false });
     const row = db.prepare(`SELECT action, channel FROM consent_records WHERE user_id = 2 ORDER BY id DESC LIMIT 1`).get();
     expect(row).toEqual({ action: 'withdraw', channel: 'web' });
-    await expect(callerFor('resident', 2).withdrawConsent({ docKey: 'child_guardian' } as any)).rejects.toThrow();
+    await expect(callerFor('resident', 2).withdrawConsent({ docKeys: ['child_guardian'] } as any)).rejects.toThrow();
+    await expect(callerFor('resident', 2).withdrawConsent({ docKeys: [] })).rejects.toThrow();
+    await expect(callerFor('resident', 2).withdrawConsent({ docKeys: ['privacy_notice', 'privacy_notice'] })).rejects.toThrow();
+  });
+
+  it('withdraw is atomic across documents', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    let calls = 0;
+    const flaky = {
+      ...consent,
+      record: (input: Parameters<ConsentRepo['record']>[0]) => {
+        if (++calls === 2) throw new Error('disk full');
+        return consent.record(input);
+      },
+    } as ConsentRepo;
+    setConsentRepoForTests(flaky, db);
+    await expect(
+      callerFor('resident', 2).withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] }),
+    ).rejects.toThrow();
+    const n = (db.prepare(`SELECT COUNT(*) AS n FROM consent_records WHERE user_id = 2 AND action = 'withdraw'`).get() as { n: number }).n;
+    expect(n).toBe(0);
+    setConsentRepoForTests(consent, db);
+    const st = await callerFor('resident', 2).withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] });
+    expect(st.filter((x) => x.withdrawn).map((x) => x.docKey).sort()).toEqual(['privacy_notice', 'service_terms']);
   });
 
   it('legalDocuments returns the three current documents', async () => {
