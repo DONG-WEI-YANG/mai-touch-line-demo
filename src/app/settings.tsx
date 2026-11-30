@@ -108,6 +108,14 @@ export default function SettingsScreen() {
       type: "navigation",
       onPress: () => router.push("/profile-edit" as any),
     },
+    ...(isResident ? [{
+      id: "household",
+      title: "我的家戶",
+      subtitle: "加入或管理家戶、同意條款與隱私偏好",
+      icon: "person.3.fill",
+      type: "navigation" as const,
+      onPress: () => router.push("/household" as any),
+    }] : []),
   ];
 
   const preferenceSettings: SettingItem[] = [

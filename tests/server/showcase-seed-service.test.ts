@@ -40,6 +40,17 @@ vi.mock("../../src/server/db", () => ({
   createDevice: async (d: any) => { const id = nextId++; state.devices.push({ id, ...d }); return id; },
 }));
 
+// 家戶建置另有真 SQLite 測試(tests/showcase-scenarios.test.ts);這裡只測公設與語音解析。
+vi.mock("../../src/server/database/adapter", () => ({ dbManager: { getRawSqlite: () => ({}) } }));
+const householdSeed = vi.hoisted(() => ({ fail: false, calledAfterDevices: false }));
+vi.mock("../../src/server/services/showcaseHouseholdSeed", () => ({
+  seedShowcaseHousehold: () => {
+    householdSeed.calledAfterDevices = state.devices.length > 0;
+    if (householdSeed.fail) throw new Error("household seed exploded");
+    return { communityId: 1, householdId: 1, managerUserId: 1, memberUserId: 2, childUserId: 3 };
+  },
+}));
+
 async function seed(opts?: { deactivateShadowing?: boolean }) {
   const { seedShowcase } = await import("../../src/server/services/showcaseSeed");
   return seedShowcase(opts);
@@ -53,6 +64,8 @@ beforeEach(() => {
   state.devices = [];
   state.updatedAmenities = [];
   state.updatedUsers = [];
+  householdSeed.fail = false;
+  householdSeed.calledAfterDevices = false;
 });
 
 describe("seedShowcase", () => {
@@ -130,5 +143,20 @@ describe("seedShowcase", () => {
     const result = await seed();
     expect(result.resident.created).toBe(false);
     expect(state.updatedUsers).toEqual([{ id: 60, data: { unitId: 50 } }]);
+  });
+
+  it("家戶建置在公設與設備之後執行,成功時回報 ok", async () => {
+    const result = await seed();
+    expect(householdSeed.calledAfterDevices).toBe(true);
+    expect(result.household).toMatchObject({ ok: true, householdId: 1, childUserId: 3 });
+  });
+
+  it("家戶建置失敗不影響公設與設備,失敗原因寫在回傳值", async () => {
+    householdSeed.fail = true;
+    const result = await seed();
+    expect(result.amenities.created).toBe(6);
+    expect(result.devices.created).toBe(5);
+    expect(result.facilityCheck).toHaveLength(6);
+    expect(result.household).toEqual({ ok: false, error: "household seed exploded" });
   });
 });

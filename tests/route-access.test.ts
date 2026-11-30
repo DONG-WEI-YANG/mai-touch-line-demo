@@ -52,7 +52,7 @@ describe("redirectTarget", () => {
   });
 
   it("住戶在自己的頁面自由移動", () => {
-    for (const path of ["/", "/wallet", "/my-bookings", "/voice-booking"]) {
+    for (const path of ["/", "/wallet", "/my-bookings", "/voice-booking", "/household"]) {
       expect(redirectTarget({ role: "resident", pathname: path })).toBeNull();
     }
   });

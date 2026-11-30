@@ -17,8 +17,11 @@ import {
   SHOWCASE_AMENITIES,
   SHOWCASE_DEVICES,
   SHOWCASE_RESIDENT,
+  SHOWCASE_COMMUNITY,
   SHOWCASE_UNIT,
 } from "../src/server/services/showcaseSeedData";
+import { seedShowcaseHousehold } from "../src/server/services/showcaseHouseholdSeed";
+import type { Database as BetterSqlite3Database } from "better-sqlite3";
 
 type Sqlite = {
   prepare: (sql: string) => {
@@ -110,6 +113,14 @@ async function main(): Promise<void> {
     deviceCount += 1;
   }
   console.log(`[showcase-seed] 設備 ${SHOWCASE_DEVICES.length} 項(新增 ${deviceCount})`);
+
+  // ── 示範社區與家戶(S1) ───────────────────────────────────────
+  const household = seedShowcaseHousehold(db as unknown as BetterSqlite3Database, {
+    managerUserId: resident.id,
+    unitId: unit.id,
+    now: Date.now(),
+  });
+  console.log(`[showcase-seed] 家戶 ${SHOWCASE_COMMUNITY.code} (id=${household.householdId},3 位成員)`);
 
   console.log("[showcase-seed] 完成 —— 開啟 /showcase 即可開始展示");
 }

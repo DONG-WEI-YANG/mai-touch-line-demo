@@ -14,8 +14,10 @@
  * 資料定義與 scripts/seed-showcase.ts 共用 showcaseSeedData.ts。
  */
 import { buildFacilityMap } from "../_core/voiceCommand";
+import { dbManager } from "../database/adapter";
 import * as db from "../db";
 
+import { seedShowcaseHousehold, type ShowcaseHouseholdResult } from "./showcaseHouseholdSeed";
 import {
   SHOWCASE_AMENITIES,
   SHOWCASE_DEVICES,
@@ -39,6 +41,8 @@ export type ShowcaseSeedResult = {
   resident: { id: number; email: string; created: boolean };
   amenities: { created: number; total: number };
   devices: { created: number; total: number };
+  /** 示範社區 JR-DEMO 與一戶(管理者、成員、兒童);失敗時 ok=false 並附原因,其餘部分不受影響。 */
+  household: ({ ok: true } & ShowcaseHouseholdResult) | { ok: false; error: string };
   /** 每個語音關鍵字實際會訂到的公設。 */
   facilityCheck: ShowcaseFacilityCheck[];
   /** 被舊資料蓋住、演出來會顯示錯名稱的關鍵字。 */
@@ -133,6 +137,22 @@ export async function seedShowcase(
     devicesCreated += 1;
   }
 
+  // ── 示範社區與家戶(S1):示範住戶當管理者,另有成員與兒童 ───────────────
+  // 排在公設與設備之後:家戶建置失敗時,其餘展示資料照樣建好,失敗原因寫進回傳值。
+  let household: ShowcaseSeedResult["household"];
+  try {
+    household = {
+      ok: true,
+      ...seedShowcaseHousehold(dbManager.getRawSqlite(), {
+        managerUserId: residentId,
+        unitId: unit.id,
+        now: Date.now(),
+      }),
+    };
+  } catch (err) {
+    household = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
   // ── 驗證:語音實際會訂到哪一個公設 ──────────────────────────────────────
   const resolve = (rows: AmenityRow[]): ShowcaseFacilityCheck[] => {
     const map = buildFacilityMap(rows);
@@ -178,6 +198,7 @@ export async function seedShowcase(
     resident: { id: residentId, email: SHOWCASE_RESIDENT.email, created: residentCreated },
     amenities: { created: amenitiesCreated, total: showcaseAmenityIds.size },
     devices: { created: devicesCreated, total: devicesTotal },
+    household,
     facilityCheck,
     shadowed,
     deactivated,

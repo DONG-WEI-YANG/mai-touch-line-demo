@@ -244,6 +244,7 @@ function ResidentLayout() {
       <Tabs.Screen name="admin/billing" options={{ href: null }} />
       <Tabs.Screen name="bills" options={{ href: null }} />
       <Tabs.Screen name="social-mediation" options={{ href: null }} />
+      <Tabs.Screen name="household" options={{ href: null }} />
     </Tabs>
   );
 }

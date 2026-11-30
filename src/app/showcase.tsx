@@ -111,8 +111,9 @@ export default function ShowcaseScreen() {
       const shadow = result.shadowed.length
         ? `;注意:${result.shadowed.map((x) => `${x.key}→${x.byName}`).join("、")} 會訂到舊公設`
         : "";
+      const household = "error" in result.household ? `;示範家戶建立失敗:${result.household.error}` : "";
       setNotice(
-        `示範資料已就緒:公設新增 ${result.amenities.created}、設備新增 ${result.devices.created}${shadow}`,
+        `示範資料已就緒:公設新增 ${result.amenities.created}、設備新增 ${result.devices.created}${shadow}${household}`,
       );
       await Promise.all([
         utils.showcase.session.invalidate(),

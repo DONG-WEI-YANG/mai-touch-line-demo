@@ -7,7 +7,14 @@
  *   語音開燈沒有硬體時燈不會亮,但系統狀態確實改變 → 可演,但必須標示模擬設備
  *   LINE 沒設定就推不出訊息,客戶手機不會響 → 擋下,不演假的
  */
+import Database from "better-sqlite3";
+import fs from "fs";
 import { describe, expect, it } from "vitest";
+
+import { makeConsentRepo } from "../src/server/consent-repo";
+import { makeHouseholdRepo } from "../src/server/household-repo";
+import { seedShowcaseHousehold } from "../src/server/services/showcaseHouseholdSeed";
+import { JOIN_REQUIRED_DOCS } from "../src/shared/consent-types";
 
 import {
   SHOWCASE_SCENARIOS,
@@ -104,5 +111,101 @@ describe("showcaseBlockReason", () => {
 
   it("查詢還沒回來時不下結論", () => {
     expect(showcaseBlockReason({ sessionError: false, session: undefined })).toBeNull();
+  });
+});
+
+describe("seedShowcaseHousehold", () => {
+  const SQL = ["0021_households.sql", "0022_legal_consents.sql"]
+    .map((f) => fs.readFileSync(`migrations/sqlite/${f}`, "utf8"))
+    .join("\n");
+  const NOW = Date.UTC(2026, 10, 30);
+  const TABLES = ["communities", "households", "household_members", "legal_documents", "consent_records", "users"];
+
+  function freshDb() {
+    const db = new Database(":memory:");
+    db.prepare(
+      `CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, openId TEXT UNIQUE, name TEXT, email TEXT,
+        role TEXT, unitId INTEGER, tier TEXT, loginMethod TEXT)`,
+    ).run();
+    for (const stmt of SQL.split(";").map((s) => s.trim()).filter(Boolean)) db.prepare(stmt).run();
+    db.prepare(`INSERT INTO users (openId, name, role) VALUES ('mgr', '王雅琳', 'resident')`).run();
+    return db;
+  }
+  const count = (db: Database.Database, table: string) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+
+  it("建立 JR-DEMO 家戶:管理者、成員、兒童各一,管理者看得到三位有效成員", () => {
+    const db = freshDb();
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    const repo = makeHouseholdRepo(db);
+    expect(repo.activeMembership(1)?.memberRole).toBe("manager");
+    expect(repo.members(r.householdId).filter((m) => m.status === "active")).toHaveLength(3);
+    expect(db.prepare(`SELECT name FROM communities WHERE code = 'JR-DEMO'`).get()).toEqual({
+      name: "精銳示範社區",
+    });
+    expect(repo.activeMembership(r.childUserId)?.memberRole).toBe("child");
+  });
+
+  it("重跑不會重複建立任何一列", () => {
+    const db = freshDb();
+    seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    const first = TABLES.map((t) => count(db, t));
+    seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW + 1000 });
+    expect(TABLES.map((t) => count(db, t))).toEqual(first);
+    expect(count(db, "legal_documents")).toBe(3);
+    // 管理者與成員各同意兩份加入必備文件,兒童一份監護同意 —— 共 5 列(任務簡報寫 3,
+    // 但 consentRequired 要求 privacy_notice 與 service_terms 兩份都有效)。
+    expect(count(db, "consent_records")).toBe(5);
+  });
+
+  it("同意紀錄的通路與代理人正確,且管理者與成員不再被要求補同意", () => {
+    const db = freshDb();
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    const rows = db
+      .prepare(`SELECT user_id AS u, doc_key AS d, action, acted_by AS a, channel FROM consent_records ORDER BY id`)
+      .all() as Array<{ u: number; d: string; action: string; a: number; channel: string }>;
+    expect(rows.every((x) => x.action === "accept" && x.channel === "admin")).toBe(true);
+    expect(rows.find((x) => x.d === "child_guardian")).toMatchObject({ u: r.childUserId, a: 1 });
+    const consent = makeConsentRepo(db);
+    expect(consent.hasCurrent(1, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
+    expect(consent.hasCurrent(r.memberUserId, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
+  });
+
+  it("已有正式文件時不以草案覆蓋,同意紀錄記在現行正式版本", () => {
+    const db = freshDb();
+    const consent = makeConsentRepo(db);
+    for (const docKey of ["privacy_notice", "service_terms", "child_guardian"] as const) {
+      consent.publish({ docKey, version: "v1", title: "正式", body: "正式內文", effectiveAt: NOW - 1000 });
+    }
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    expect(count(db, "legal_documents")).toBe(3);
+    const versions = db.prepare(`SELECT DISTINCT version FROM consent_records`).all();
+    expect(versions).toEqual([{ version: "v1" }]);
+    expect(count(db, "consent_records")).toBe(5);
+    expect(consent.hasCurrent(r.memberUserId, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
+  });
+
+  it("production 且沒有任何文件時不發布草案、不寫同意紀錄,也不丟錯", () => {
+    const saved = process.env.APP_PROFILE;
+    process.env.APP_PROFILE = "production";
+    try {
+      const db = freshDb();
+      const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+      expect(count(db, "legal_documents")).toBe(0);
+      expect(count(db, "consent_records")).toBe(0);
+      expect(makeHouseholdRepo(db).members(r.householdId).filter((m) => m.status === "active")).toHaveLength(3);
+    } finally {
+      if (saved === undefined) delete process.env.APP_PROFILE;
+      else process.env.APP_PROFILE = saved;
+    }
+  });
+
+  it("示範兒童與正式加入的兒童一樣開啟兒童模式", () => {
+    const db = freshDb();
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW + 1000 });
+    const repo = makeHouseholdRepo(db);
+    expect(repo.getPreferences(r.childUserId).kidMode).toBe(true);
+    expect(repo.getPreferences(r.memberUserId).kidMode).toBe(false);
   });
 });
