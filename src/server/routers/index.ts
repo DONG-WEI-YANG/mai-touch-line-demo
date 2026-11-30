@@ -20,6 +20,7 @@ import { lineAdminRouter } from "./lineAdminRouter";
 import { announcementsRouter } from "./announcements";
 import { packagesRouter } from "./packages";
 import { parkingRouter } from "./parking";
+import { householdsRouter } from "./households";
 import { getSystemDiagnostics } from "../services/systemDiagnostics";
 import { dbManager } from "../database/adapter";
 
@@ -86,6 +87,7 @@ export const appRouter = router({
   announcements: announcementsRouter,
   packages: packagesRouter,
   parking: parkingRouter,
+  households: householdsRouter,
 });
 
 export type AppRouter = typeof appRouter;

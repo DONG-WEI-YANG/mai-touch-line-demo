@@ -1,7 +1,15 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import { makeHouseholdRepo, HouseholdError, type HouseholdRepo } from '../src/server/household-repo';
+import { makeConsentRepo, type ConsentRepo } from '../src/server/consent-repo';
+import {
+  householdsRouter,
+  setHouseholdRepoForTests,
+  resetHouseholdRepoForTests,
+  setConsentRepoForTests,
+  resetConsentRepoForTests,
+} from '../src/server/routers/households';
 
 const SQL_021 = fs.readFileSync('migrations/sqlite/0021_households.sql', 'utf8');
 const SQL_022 = fs.readFileSync('migrations/sqlite/0022_legal_consents.sql', 'utf8');
@@ -255,5 +263,201 @@ describe('HouseholdRepo invites and membership', () => {
         );
       }
     });
+  });
+});
+
+describe('householdsRouter', () => {
+  let consent: ConsentRepo;
+  let hh: number;
+  const t0 = Date.now();
+  const publish = (docKey: 'privacy_notice' | 'service_terms' | 'child_guardian', version: string, effectiveAt = t0 - 60000) =>
+    consent.publish({ docKey, version, title: `${docKey} ${version}`, body: 'body', effectiveAt });
+  const CUR = { privacy_notice: 'v1', service_terms: 'v1' };
+  const savedProfile = process.env.APP_PROFILE;
+
+  beforeEach(() => {
+    consent = makeConsentRepo(db);
+    for (const k of ['privacy_notice', 'service_terms', 'child_guardian'] as const) publish(k, 'v1');
+    hh = repo.createHousehold({ communityId, unitId: 101, name: 'A1', managerUserId: 1 });
+    repo.createHousehold({ communityId, unitId: 102, name: 'B1', managerUserId: 4 });
+    setHouseholdRepoForTests(repo);
+    setConsentRepoForTests(consent, db);
+  });
+
+  afterEach(() => {
+    if (savedProfile === undefined) delete process.env.APP_PROFILE;
+    else process.env.APP_PROFILE = savedProfile;
+    resetHouseholdRepoForTests();
+    resetConsentRepoForTests();
+  });
+
+  function callerFor(role: 'resident' | 'admin' | 'logistics', userId: number) {
+    return householdsRouter.createCaller({
+      user: { id: userId, role, openId: `u${userId}` },
+      req: { protocol: 'https', headers: {} },
+      res: { clearCookie: () => {} },
+    } as any);
+  }
+  const rowsFor = (uid: number) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM consent_records WHERE user_id = ?`).get(uid) as { n: number }).n;
+
+  it('manager invites, Bob joins, mine lists 2', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    const mine = await callerFor('resident', 1).mine();
+    expect(mine.household).toMatchObject({ id: hh, name: 'A1', communityId });
+    expect(mine.myRole).toBe('manager');
+    expect(mine.members).toHaveLength(2);
+  });
+
+  it('mine without household', async () => {
+    expect(await callerFor('resident', 3).mine()).toEqual({
+      household: null, myRole: null, members: [], consentRequired: false,
+    });
+  });
+
+  it('child cannot create invites', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'child', guardianConfirmed: true });
+    await callerFor('resident', 3).redeemInvite({ code, accepted: { privacy_notice: '', service_terms: '' } });
+    await expect(callerFor('resident', 3).createInvite({ memberRole: 'member' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('child invite without guardianConfirmed is CONFLICT', async () => {
+    await expect(callerFor('resident', 1).createInvite({ memberRole: 'child' })).rejects.toMatchObject({
+      code: 'CONFLICT',
+      message: '邀請兒童需由法定代理人確認同意',
+    });
+  });
+
+  it('revoking a user outside own household is FORBIDDEN', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    await expect(callerFor('resident', 4).revokeMember({ targetUserId: 2 })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(repo.activeMembership(2)).not.toBeNull();
+  });
+
+  it('manager revokes own member', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    const r = await callerFor('resident', 1).revokeMember({ targetUserId: 2 });
+    expect(r.status).toBe('revoked');
+  });
+
+  it('resident cannot list, staff can, admin createHousehold', async () => {
+    await expect(callerFor('resident', 1).list({ communityId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const rows = await callerFor('logistics', 9).list({ communityId });
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ name: 'A1', activeMembers: 1 });
+    const r = await callerFor('admin', 9).createHousehold({ communityId, unitId: 103, name: 'C1', managerUserId: 2 });
+    expect(r.id).toBeGreaterThan(0);
+    await expect(callerFor('admin', 9).createHousehold({ communityId, unitId: 103, name: 'dup', managerUserId: 3 })).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('redeem code is case-insensitive', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    const m = await callerFor('resident', 2).redeemInvite({ code: code.toLowerCase(), accepted: CUR });
+    expect(m.userId).toBe(2);
+  });
+
+  it('stale version blocks the join', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await expect(
+      callerFor('resident', 2).redeemInvite({ code, accepted: { privacy_notice: 'old', service_terms: 'v1' } }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED', message: '請先閱讀並同意最新版個資告知與服務說明' });
+    expect(repo.members(hh)).toHaveLength(1);
+    expect(rowsFor(2)).toBe(0);
+    const m = await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    expect(m.userId).toBe(2);
+  });
+
+  it('rolls back the join when recording consent fails', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    const broken = { ...consent, record: () => { throw new Error('disk full'); } } as ConsentRepo;
+    setConsentRepoForTests(broken, db);
+    await expect(callerFor('resident', 2).redeemInvite({ code, accepted: CUR })).rejects.toThrow();
+    expect(repo.activeMembership(2)).toBeNull();
+    setConsentRepoForTests(consent, db);
+    expect((await callerFor('resident', 2).redeemInvite({ code, accepted: CUR })).userId).toBe(2);
+  });
+
+  it('join writes both consents', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    const st = await callerFor('resident', 2).consentStatus();
+    for (const k of ['privacy_notice', 'service_terms']) {
+      expect(st.find((s) => s.docKey === k)?.upToDate).toBe(true);
+    }
+  });
+
+  it('new version sets consentRequired until accepted', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    expect((await callerFor('resident', 2).mine()).consentRequired).toBe(false);
+    publish('service_terms', 'v2', t0 - 1000);
+    expect((await callerFor('resident', 2).mine()).consentRequired).toBe(true);
+    await expect(
+      callerFor('resident', 2).acceptConsent({ accepted: [{ docKey: 'service_terms', version: 'v1' }] }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    await callerFor('resident', 2).acceptConsent({ accepted: [{ docKey: 'service_terms', version: 'v2' }] });
+    expect((await callerFor('resident', 2).mine()).consentRequired).toBe(false);
+  });
+
+  it('withdrawConsent appends a web withdraw row and flips status', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    const st = await callerFor('resident', 2).withdrawConsent({ docKey: 'privacy_notice' });
+    expect(st.find((s) => s.docKey === 'privacy_notice')).toMatchObject({ withdrawn: true, upToDate: false });
+    const row = db.prepare(`SELECT action, channel FROM consent_records WHERE user_id = 2 ORDER BY id DESC LIMIT 1`).get();
+    expect(row).toEqual({ action: 'withdraw', channel: 'web' });
+    await expect(callerFor('resident', 2).withdrawConsent({ docKey: 'child_guardian' } as any)).rejects.toThrow();
+  });
+
+  it('legalDocuments returns the three current documents', async () => {
+    const docs = await callerFor('resident', 2).legalDocuments();
+    expect(docs.map((d) => d.docKey).sort()).toEqual(['child_guardian', 'privacy_notice', 'service_terms']);
+    expect(docs[0]).toHaveProperty('body');
+  });
+
+  it('missing current document blocks joining in any profile', async () => {
+    db.prepare(`DELETE FROM legal_documents WHERE doc_key = 'service_terms'`).run();
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    await expect(callerFor('resident', 2).redeemInvite({ code, accepted: CUR })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED', message: '條款尚未正式發布',
+    });
+    expect(repo.members(hh)).toHaveLength(1);
+  });
+
+  it('draft blocks production', async () => {
+    db.prepare(`DELETE FROM legal_documents`).run();
+    for (const k of ['privacy_notice', 'service_terms', 'child_guardian'] as const) publish(k, 'draft-2026-11-30');
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    const draft = { privacy_notice: 'draft-2026-11-30', service_terms: 'draft-2026-11-30' };
+    process.env.APP_PROFILE = 'production';
+    await expect(callerFor('resident', 2).redeemInvite({ code, accepted: draft })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED', message: '條款尚未正式發布',
+    });
+    await expect(
+      callerFor('resident', 2).acceptConsent({ accepted: [{ docKey: 'privacy_notice', version: 'draft-2026-11-30' }] }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED', message: '條款尚未正式發布' });
+    expect(repo.members(hh)).toHaveLength(1);
+    delete process.env.APP_PROFILE;
+    expect((await callerFor('resident', 2).redeemInvite({ code, accepted: draft })).userId).toBe(2);
+  });
+
+  it('child joins without accepting', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'child', guardianConfirmed: true });
+    const m = await callerFor('resident', 3).redeemInvite({ code, accepted: { privacy_notice: '', service_terms: '' } });
+    expect(m.memberRole).toBe('child');
+    expect((await callerFor('resident', 3).mine()).consentRequired).toBe(false);
+  });
+
+  it('preferences are self only and validated', async () => {
+    const c = callerFor('resident', 1);
+    expect((await c.preferences()).shareRecordsWithHousehold).toBe(false);
+    const p = await c.updatePreferences({ quietStart: '22:00', quietEnd: '07:00', kidMode: false });
+    expect(p).toMatchObject({ quietStart: '22:00', quietEnd: '07:00' });
+    await expect(c.updatePreferences({ quietStart: '25:00' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(c.updatePreferences({ kidMode: 'yes' } as any)).rejects.toThrow();
+    expect((await callerFor('resident', 2).preferences()).quietStart).toBeNull();
   });
 });
