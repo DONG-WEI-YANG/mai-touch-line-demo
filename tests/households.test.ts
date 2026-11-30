@@ -4,6 +4,7 @@ import fs from 'fs';
 import { makeHouseholdRepo, HouseholdError, type HouseholdRepo } from '../src/server/household-repo';
 
 const SQL_021 = fs.readFileSync('migrations/sqlite/0021_households.sql', 'utf8');
+const SQL_022 = fs.readFileSync('migrations/sqlite/0022_legal_consents.sql', 'utf8');
 
 let db: Database.Database;
 let repo: HouseholdRepo;
@@ -15,7 +16,7 @@ beforeEach(() => {
   db.prepare(
     `INSERT INTO users (id, name, role) VALUES (1,'Alice','resident'),(2,'Bob','resident'),(3,'Kid','resident'),(4,'Carol','resident'),(9,'Admin','admin')`,
   ).run();
-  for (const stmt of SQL_021.split(';').map((s) => s.trim()).filter(Boolean)) {
+  for (const stmt of [SQL_021, SQL_022].join('\n').split(';').map((s) => s.trim()).filter(Boolean)) {
     db.prepare(stmt).run();
   }
   repo = makeHouseholdRepo(db);
@@ -159,6 +160,37 @@ describe('HouseholdRepo invites and membership', () => {
     repo.redeemInvite({ code: invite().code, userId: 2, now });
     expect(repo.activeMembership(2)?.status).toBe('active');
     expect(repo.members(hh).filter((m) => m.userId === 2)).toHaveLength(2);
+  });
+
+  it('child invite requires guardian confirmation', () => {
+    const err = codeOf(() => repo.createInvite({ householdId: hh, memberRole: 'child', createdBy: 1, now }));
+    expect(err.code).toBe('CONFLICT');
+    expect(err.message).toBe('邀請兒童需由法定代理人確認同意');
+    const err2 = codeOf(() =>
+      repo.createInvite({ householdId: hh, memberRole: 'child', createdBy: 1, now, guardianConfirmed: true }),
+    );
+    expect(err2.code).toBe('CONFLICT');
+  });
+
+  it('redeeming a child invite records guardian consent', () => {
+    const { code } = repo.createInvite({
+      householdId: hh,
+      memberRole: 'child',
+      createdBy: 1,
+      now,
+      guardianConfirmed: true,
+      guardianConsentVersion: 'draft-2026-11-30',
+    });
+    repo.redeemInvite({ code, userId: 3, now });
+    const rows = db.prepare(`SELECT * FROM consent_records WHERE user_id = 3`).all() as any[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      doc_key: 'child_guardian',
+      version: 'draft-2026-11-30',
+      action: 'accept',
+      acted_by: 1,
+      channel: 'web',
+    });
   });
 
   it('concurrent redeem yields one member', () => {

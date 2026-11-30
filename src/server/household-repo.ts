@@ -78,6 +78,8 @@ export function makeHouseholdRepo(db: Database.Database) {
       createdBy: number;
       now: number;
       ttlMinutes?: number;
+      guardianConfirmed?: boolean;
+      guardianConsentVersion?: string;
     }): { code: string; expiresAt: number } {
       const actor = db
         .prepare(
@@ -88,15 +90,19 @@ export function makeHouseholdRepo(db: Database.Database) {
       if (actor?.memberRole !== 'manager') {
         throw new HouseholdError('FORBIDDEN', '只有家戶管理者可以建立邀請碼');
       }
+      if (input.memberRole === 'child' && !(input.guardianConfirmed === true && input.guardianConsentVersion)) {
+        throw new HouseholdError('CONFLICT', '邀請兒童需由法定代理人確認同意');
+      }
+      const guardianVersion = input.memberRole === 'child' ? input.guardianConsentVersion! : null;
       const expiresAt = input.now + (input.ttlMinutes ?? 1440) * 60000;
       for (let attempt = 0; attempt < 5; attempt++) {
         const code = generateInviteCode();
         const r = db
           .prepare(
-            `INSERT OR IGNORE INTO household_invites (code, household_id, member_role, created_by, expires_at)
-             VALUES (?, ?, ?, ?, ?)`,
+            `INSERT OR IGNORE INTO household_invites (code, household_id, member_role, created_by, expires_at, guardian_consent_version)
+             VALUES (?, ?, ?, ?, ?, ?)`,
           )
-          .run(code, input.householdId, input.memberRole, input.createdBy, expiresAt);
+          .run(code, input.householdId, input.memberRole, input.createdBy, expiresAt, guardianVersion);
         if (r.changes === 1) return { code, expiresAt };
       }
       throw new HouseholdError('CONFLICT', '無法產生邀請碼，請重試');
@@ -124,11 +130,26 @@ export function makeHouseholdRepo(db: Database.Database) {
           .get(input.userId);
         if (existing) throw new HouseholdError('CONFLICT', '已加入其他家戶，請先退出');
         const inv = db
-          .prepare(`SELECT household_id AS householdId, member_role AS memberRole FROM household_invites WHERE code = ?`)
-          .get(input.code) as { householdId: number; memberRole: MemberRole };
+          .prepare(
+            `SELECT household_id AS householdId, member_role AS memberRole, created_by AS createdBy,
+                    guardian_consent_version AS guardianVersion
+             FROM household_invites WHERE code = ?`,
+          )
+          .get(input.code) as {
+          householdId: number;
+          memberRole: MemberRole;
+          createdBy: number;
+          guardianVersion: string | null;
+        };
         const r = db
           .prepare(`INSERT INTO household_members (household_id, user_id, member_role) VALUES (?, ?, ?)`)
           .run(inv.householdId, input.userId, inv.memberRole);
+        if (inv.memberRole === 'child') {
+          db.prepare(
+            `INSERT INTO consent_records (user_id, doc_key, version, action, acted_by, channel, created_at)
+             VALUES (?, 'child_guardian', ?, 'accept', ?, 'web', ?)`,
+          ).run(input.userId, inv.guardianVersion, inv.createdBy, input.now);
+        }
         return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(Number(r.lastInsertRowid)) as MemberRow;
       })();
     },
