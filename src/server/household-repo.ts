@@ -1,8 +1,11 @@
 import crypto from 'crypto';
 import type Database from 'better-sqlite3';
-import type { MemberRole } from '../shared/household-types';
+import type { MemberPreferences, MemberRole } from '../shared/household-types';
+import { DEFAULT_PREFERENCES } from '../shared/household-privacy';
 
 export type { MemberRole };
+
+const QUIET_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export type MemberRow = {
   id: number;
@@ -39,7 +42,7 @@ const MEMBER_SELECT = `
   FROM household_members m LEFT JOIN users u ON u.id = m.user_id`;
 
 export function makeHouseholdRepo(db: Database.Database) {
-  return {
+  const repo = {
     createCommunity(input: { code: string; name: string }): number {
       const r = db
         .prepare(`INSERT INTO communities (code, name) VALUES (?, ?)`)
@@ -211,7 +214,63 @@ export function makeHouseholdRepo(db: Database.Database) {
         .prepare(`${MEMBER_SELECT} WHERE m.household_id = ? ORDER BY m.id`)
         .all(householdId) as MemberRow[];
     },
+
+    getPreferences(userId: number): MemberPreferences {
+      const row = db
+        .prepare(
+          `SELECT share_records_with_household AS share, receive_household_push AS push,
+                  quiet_start AS quietStart, quiet_end AS quietEnd, kid_mode AS kid
+           FROM member_preferences WHERE user_id = ?`,
+        )
+        .get(userId) as
+        | { share: number; push: number; quietStart: string | null; quietEnd: string | null; kid: number }
+        | undefined;
+      if (!row) return { ...DEFAULT_PREFERENCES };
+      return {
+        shareRecordsWithHousehold: row.share === 1,
+        receiveHouseholdPush: row.push === 1,
+        quietStart: row.quietStart,
+        quietEnd: row.quietEnd,
+        kidMode: row.kid === 1,
+      };
+    },
+
+    updatePreferences(userId: number, patch: Partial<MemberPreferences>): MemberPreferences {
+      for (const key of ['quietStart', 'quietEnd'] as const) {
+        const v = patch[key];
+        if (v !== undefined && v !== null && !QUIET_TIME_RE.test(v)) {
+          throw new HouseholdError('CONFLICT', '安靜時段格式需為 HH:MM');
+        }
+      }
+      return db.transaction(() => {
+        const next = { ...repo.getPreferences(userId) };
+        for (const key of Object.keys(next) as (keyof MemberPreferences)[]) {
+          if (patch[key] !== undefined) (next as Record<string, unknown>)[key] = patch[key];
+        }
+        db.prepare(
+          `INSERT INTO member_preferences
+             (user_id, share_records_with_household, receive_household_push, quiet_start, quiet_end, kid_mode, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(user_id) DO UPDATE SET
+             share_records_with_household = excluded.share_records_with_household,
+             receive_household_push = excluded.receive_household_push,
+             quiet_start = excluded.quiet_start,
+             quiet_end = excluded.quiet_end,
+             kid_mode = excluded.kid_mode,
+             updated_at = CURRENT_TIMESTAMP`,
+        ).run(
+          userId,
+          next.shareRecordsWithHousehold ? 1 : 0,
+          next.receiveHouseholdPush ? 1 : 0,
+          next.quietStart,
+          next.quietEnd,
+          next.kidMode ? 1 : 0,
+        );
+        return next;
+      })();
+    },
   };
+  return repo;
 }
 
 export type HouseholdRepo = ReturnType<typeof makeHouseholdRepo>;
