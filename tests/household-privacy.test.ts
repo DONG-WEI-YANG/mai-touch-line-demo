@@ -191,7 +191,25 @@ describe('sharing consent resets on membership change', () => {
   it('failed join does not reset', () => {
     repo.updatePreferences(3, { shareRecordsWithHousehold: true });
     const { code } = repo.createInvite({ householdId: hhA, memberRole: 'member', createdBy: 1, now });
-    expect(() => repo.redeemInvite({ code, userId: 3, now })).toThrow(HouseholdError);
+    try {
+      repo.redeemInvite({ code, userId: 3, now });
+      expect.unreachable('join should have failed');
+    } catch (e) {
+      expect(e).toBeInstanceOf(HouseholdError);
+      expect((e as HouseholdError).code).toBe('CONFLICT');
+    }
     expect(repo.getPreferences(3).shareRecordsWithHousehold).toBe(true);
+  });
+  it('creating a household starts with sharing off', () => {
+    repo.updatePreferences(2, { shareRecordsWithHousehold: true, quietStart: '22:00', quietEnd: '07:00', kidMode: true });
+    const community = (db.prepare(`SELECT id FROM communities LIMIT 1`).get() as { id: number }).id;
+    repo.createHousehold({ communityId: community, name: 'C', managerUserId: 2 });
+    expect(repo.getPreferences(2)).toEqual({
+      shareRecordsWithHousehold: false,
+      receiveHouseholdPush: true,
+      quietStart: '22:00',
+      quietEnd: '07:00',
+      kidMode: true,
+    });
   });
 });
