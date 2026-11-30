@@ -130,3 +130,68 @@ describe('preferences repo', () => {
     expect(p.quietEnd).toBeNull();
   });
 });
+
+describe('sharing consent resets on membership change', () => {
+  let db: Database.Database;
+  let repo: HouseholdRepo;
+  let hhA: number;
+  let hhB: number;
+  const now = Date.UTC(2026, 10, 30);
+  const join = (householdId: number, managerId: number, userId: number) => {
+    const { code } = repo.createInvite({ householdId, memberRole: 'member', createdBy: managerId, now });
+    return repo.redeemInvite({ code, userId, now });
+  };
+  const rowCount = (userId: number) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM member_preferences WHERE user_id = ?`).get(userId) as { n: number }).n;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.prepare(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT)`).run();
+    for (const [id, name] of [[1, 'Alice'], [2, 'Bob'], [3, 'Carol']] as const) {
+      db.prepare(`INSERT INTO users (id, name, role) VALUES (?, ?, 'resident')`).run(id, name);
+    }
+    const sql = ['0021_households.sql', '0022_legal_consents.sql']
+      .map((f) => fs.readFileSync(`migrations/sqlite/${f}`, 'utf8'))
+      .join('\n');
+    for (const stmt of sql.split(';').map((s) => s.trim()).filter(Boolean)) db.prepare(stmt).run();
+    repo = makeHouseholdRepo(db);
+    const community = repo.createCommunity({ code: 'C1', name: 'Community' });
+    hhA = repo.createHousehold({ communityId: community, name: 'A', managerUserId: 1 });
+    hhB = repo.createHousehold({ communityId: community, name: 'B', managerUserId: 3 });
+  });
+
+  it('leaving resets sharing but keeps personal prefs', () => {
+    join(hhA, 1, 2);
+    repo.updatePreferences(2, {
+      shareRecordsWithHousehold: true,
+      quietStart: '22:00',
+      quietEnd: '07:00',
+      receiveHouseholdPush: false,
+    });
+    repo.revokeMember({ householdId: hhA, targetUserId: 2, actorUserId: 2, now });
+    expect(repo.getPreferences(2)).toEqual({
+      shareRecordsWithHousehold: false,
+      receiveHouseholdPush: false,
+      quietStart: '22:00',
+      quietEnd: '07:00',
+      kidMode: false,
+    });
+  });
+  it('joining another household starts with sharing off', () => {
+    repo.updatePreferences(2, { shareRecordsWithHousehold: true });
+    join(hhB, 3, 2);
+    expect(repo.getPreferences(2).shareRecordsWithHousehold).toBe(false);
+  });
+  it('revoke without a preferences row creates none', () => {
+    join(hhA, 1, 2);
+    expect(rowCount(2)).toBe(0);
+    repo.revokeMember({ householdId: hhA, targetUserId: 2, actorUserId: 1, now });
+    expect(rowCount(2)).toBe(0);
+  });
+  it('failed join does not reset', () => {
+    repo.updatePreferences(3, { shareRecordsWithHousehold: true });
+    const { code } = repo.createInvite({ householdId: hhA, memberRole: 'member', createdBy: 1, now });
+    expect(() => repo.redeemInvite({ code, userId: 3, now })).toThrow(HouseholdError);
+    expect(repo.getPreferences(3).shareRecordsWithHousehold).toBe(true);
+  });
+});

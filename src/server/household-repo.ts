@@ -158,6 +158,10 @@ export function makeHouseholdRepo(db: Database.Database) {
         const r = db
           .prepare(`INSERT INTO household_members (household_id, user_id, member_role) VALUES (?, ?, ?)`)
           .run(inv.householdId, input.userId, inv.memberRole);
+        // Sharing consent is per household, so it never carries over a membership change.
+        db.prepare(
+          `UPDATE member_preferences SET share_records_with_household = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
+        ).run(input.userId);
         if (inv.memberRole === 'child') {
           db.prepare(
             `INSERT INTO consent_records (user_id, doc_key, version, action, acted_by, channel, created_at)
@@ -205,6 +209,10 @@ export function makeHouseholdRepo(db: Database.Database) {
         db.prepare(
           `UPDATE household_invites SET expires_at = 0 WHERE created_by = ? AND household_id = ? AND used_at IS NULL`,
         ).run(input.targetUserId, input.householdId);
+        // Sharing consent is per household, so it never carries over a membership change.
+        db.prepare(
+          `UPDATE member_preferences SET share_records_with_household = 0, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
+        ).run(input.targetUserId);
         return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(target.id) as MemberRow;
       })();
     },
