@@ -321,7 +321,7 @@ export default function HouseholdScreen() {
             {consentRequired && (
               <View style={[s.card, { borderColor: colors.warning, backgroundColor: colors.surface }]}>
                 <Text accessibilityRole="alert" style={[s.h2, { color: colors.warning }]}>{consentBannerTitle(consentQ.data)}</Text>
-                <Text style={[s.small, { color: colors.muted, marginBottom: 12 }]}>同意前，邀請、移除成員與偏好設定暫時無法使用。</Text>
+                <Text style={[s.small, { color: colors.muted, marginBottom: 12 }]}>同意前，邀請、移除成員與偏好設定暫時無法使用；仍可關閉分享紀錄與家戶推播。</Text>
                 {consentForm("同意並繼續", reaccept, canSubmitConsent(consentInput))}
               </View>
             )}
@@ -391,19 +391,19 @@ export default function HouseholdScreen() {
                       <Text style={[s.memberName, { color: colors.foreground }]}>與家戶分享我的紀錄</Text>
                       <Text style={[s.small, { color: colors.muted }]}>預設關閉；退出或被移除時會自動關閉。</Text>
                     </View>
-                    <Switch accessibilityLabel="與家戶分享我的紀錄" value={prefs.shareRecordsWithHousehold} disabled={pending || consentRequired} onValueChange={(v) => void savePrefs({ shareRecordsWithHousehold: v })} trackColor={{ false: colors.border, true: colors.primary }} thumbColor="#fff" />
+                    <Switch accessibilityLabel="與家戶分享我的紀錄" value={prefs.shareRecordsWithHousehold} disabled={pending || (consentRequired && !prefs.shareRecordsWithHousehold)} onValueChange={(v) => void savePrefs({ shareRecordsWithHousehold: v })} trackColor={{ false: colors.border, true: colors.primary }} thumbColor="#fff" />
                   </View>
                   <View style={s.switchRow}>
                     <View style={{ flex: 1 }}>
                       <Text style={[s.memberName, { color: colors.foreground }]}>接收家戶推播</Text>
                     </View>
-                    <Switch accessibilityLabel="接收家戶推播" value={prefs.receiveHouseholdPush} disabled={pending || consentRequired} onValueChange={(v) => void savePrefs({ receiveHouseholdPush: v })} trackColor={{ false: colors.border, true: colors.primary }} thumbColor="#fff" />
+                    <Switch accessibilityLabel="接收家戶推播" value={prefs.receiveHouseholdPush} disabled={pending || (consentRequired && !prefs.receiveHouseholdPush)} onValueChange={(v) => void savePrefs({ receiveHouseholdPush: v })} trackColor={{ false: colors.border, true: colors.primary }} thumbColor="#fff" />
                   </View>
                   <Text style={[s.label, { color: colors.foreground }]}>安靜時段（台北時間，HH:MM，兩格留空表示不設定）</Text>
                   <View style={s.quietRow}>
-                    <TextInput accessibilityLabel="安靜時段開始" value={quietStart} onChangeText={setQuietStart} placeholder="22:00" placeholderTextColor={colors.muted} maxLength={5} style={[s.input, s.quietInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]} />
+                    <TextInput accessibilityLabel="安靜時段開始" editable={!consentRequired} value={quietStart} onChangeText={setQuietStart} placeholder="22:00" placeholderTextColor={colors.muted} maxLength={5} style={[s.input, s.quietInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]} />
                     <Text style={{ color: colors.muted }}>至</Text>
-                    <TextInput accessibilityLabel="安靜時段結束" value={quietEnd} onChangeText={setQuietEnd} placeholder="07:00" placeholderTextColor={colors.muted} maxLength={5} style={[s.input, s.quietInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]} />
+                    <TextInput accessibilityLabel="安靜時段結束" editable={!consentRequired} value={quietEnd} onChangeText={setQuietEnd} placeholder="07:00" placeholderTextColor={colors.muted} maxLength={5} style={[s.input, s.quietInput, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]} />
                   </View>
                   <Btn label="儲存安靜時段" tone="plain" onPress={saveQuiet} disabled={pending || consentRequired} />
                 </>

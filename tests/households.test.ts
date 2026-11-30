@@ -572,6 +572,71 @@ describe('householdsRouter', () => {
     });
   });
 
+  describe('privacy-reducing changes stay open without current consent', () => {
+    const STALE = { code: 'PRECONDITION_FAILED', message: '請先閱讀並同意最新版個資告知與服務說明' };
+    const bob = () => callerFor('resident', 2);
+    const joinBobSharing = async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+      await bob().redeemInvite({ code, accepted: CUR });
+      await bob().updatePreferences({ shareRecordsWithHousehold: true, receiveHouseholdPush: true, quietStart: '21:00', quietEnd: '06:00' });
+    };
+    const SHARING_ON = { shareRecordsWithHousehold: true, receiveHouseholdPush: true, quietStart: '21:00', quietEnd: '06:00', kidMode: false };
+
+    const expectOnlyReductionsOpen = async () => {
+      const before = repo.getPreferences(2);
+      for (const patch of [
+        { shareRecordsWithHousehold: true },
+        { receiveHouseholdPush: true },
+        { quietStart: '22:00', quietEnd: '07:00' },
+        { receiveHouseholdPush: false, quietStart: '22:00' },
+      ]) {
+        await expect(bob().updatePreferences(patch)).rejects.toMatchObject(STALE);
+        expect(repo.getPreferences(2)).toEqual(before);
+      }
+      expect((await bob().updatePreferences({ receiveHouseholdPush: false })).receiveHouseholdPush).toBe(false);
+      expect((await bob().updatePreferences({ shareRecordsWithHousehold: false })).shareRecordsWithHousehold).toBe(false);
+      expect(repo.getPreferences(2)).toMatchObject({ shareRecordsWithHousehold: false, receiveHouseholdPush: false, quietStart: before.quietStart, quietEnd: before.quietEnd });
+    };
+
+    it('after withdrawing, only turning sharing or push off is allowed', async () => {
+      await joinBobSharing();
+      await bob().withdrawConsent({ docKeys: ['service_terms'] });
+      expect(repo.getPreferences(2).shareRecordsWithHousehold).toBe(true);
+      await expectOnlyReductionsOpen();
+    });
+
+    it('an outdated version behaves the same as a withdrawal', async () => {
+      await joinBobSharing();
+      publish('service_terms', 'v2', t0 - 1000);
+      await expectOnlyReductionsOpen();
+    });
+
+    it('callers with current consent are unaffected', async () => {
+      await joinBobSharing();
+      expect(await bob().updatePreferences({ quietStart: '23:00' })).toMatchObject({ quietStart: '23:00', shareRecordsWithHousehold: true });
+    });
+
+    it('withdrawing privacy_notice turns sharing off and keeps other preferences', async () => {
+      await joinBobSharing();
+      await bob().withdrawConsent({ docKeys: ['privacy_notice'] });
+      expect(repo.getPreferences(2)).toEqual({ ...SHARING_ON, shareRecordsWithHousehold: false });
+    });
+
+    it('withdrawing only service_terms leaves sharing as it was', async () => {
+      await joinBobSharing();
+      await bob().withdrawConsent({ docKeys: ['service_terms'] });
+      expect(repo.getPreferences(2)).toEqual(SHARING_ON);
+    });
+
+    it('a failed withdraw leaves sharing unchanged', async () => {
+      await joinBobSharing();
+      const broken = { ...consent, record: () => { throw new Error('disk full'); } } as ConsentRepo;
+      setConsentRepoForTests(broken, db);
+      await expect(bob().withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] })).rejects.toThrow();
+      expect(repo.getPreferences(2)).toEqual(SHARING_ON);
+    });
+  });
+
   describe('child consent is managed by the guardian (F3)', () => {
     const joinKid = async () => {
       const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'child', guardianConfirmed: true });

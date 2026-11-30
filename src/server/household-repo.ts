@@ -225,6 +225,11 @@ export function makeHouseholdRepo(db: Database.Database) {
       })();
     },
 
+    /** Turns "share my records with the household" off. Leaves every other preference as it is. */
+    resetSharingConsent(userId: number): void {
+      resetSharingConsent(db, userId);
+    },
+
     members(householdId: number): MemberRow[] {
       return db
         .prepare(`${MEMBER_SELECT} WHERE m.household_id = ? ORDER BY m.id`)

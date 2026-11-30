@@ -87,6 +87,20 @@ function requireCurrentConsent(membership: MemberRow | null, now: number): void 
   }
 }
 
+/**
+ * True when every key present only turns sharing or household push off.
+ * An empty patch is not a reduction, so it stays behind the consent check.
+ */
+function isPrivacyReducing(patch: Record<string, unknown>): boolean {
+  const present = Object.entries(patch).filter(([, v]) => v !== undefined);
+  return (
+    present.length > 0 &&
+    present.every(
+      ([k, v]) => (k === 'shareRecordsWithHousehold' || k === 'receiveHouseholdPush') && v === false,
+    )
+  );
+}
+
 /** A child's consent is given and withdrawn by the guardian, never by the child. */
 function rejectChildConsentChange(userId: number): void {
   if (getRepo().activeMembership(userId)?.memberRole === 'child') {
@@ -237,7 +251,8 @@ export const householdsRouter = router({
     )
     .mutation(({ ctx, input }) => {
       const repo = getRepo();
-      requireCurrentConsent(repo.activeMembership(ctx.user.id), Date.now());
+      // Turning sharing or push off never requires agreeing to terms first.
+      if (!isPrivacyReducing(input)) requireCurrentConsent(repo.activeMembership(ctx.user.id), Date.now());
       return mapErrors(() => repo.updatePreferences(ctx.user.id, input));
     }),
 
@@ -307,8 +322,10 @@ export const householdsRouter = router({
           if (!version) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: NOT_PUBLISHED });
           return { docKey, version };
         });
-        // All withdraw rows succeed or fail together.
+        // All withdraw rows, and the sharing reset, succeed or fail together.
         getDb().transaction(() => {
+          // Without the privacy notice there is no basis for sharing records with the household.
+          if (input.docKeys.includes('privacy_notice')) getRepo().resetSharingConsent(ctx.user.id);
           for (const { docKey, version } of versions) {
             consent.record({
               userId: ctx.user.id,
