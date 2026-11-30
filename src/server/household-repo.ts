@@ -93,8 +93,12 @@ export function makeHouseholdRepo(db: Database.Database) {
       if (input.memberRole === 'child' && !(input.guardianConfirmed === true && input.guardianConsentVersion)) {
         throw new HouseholdError('CONFLICT', '邀請兒童需由法定代理人確認同意');
       }
+      const ttlMinutes = input.ttlMinutes ?? 1440;
+      if (!Number.isInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 10080) {
+        throw new HouseholdError('CONFLICT', '邀請碼有效時間需在 1 分鐘到 7 天之間');
+      }
       const guardianVersion = input.memberRole === 'child' ? input.guardianConsentVersion! : null;
-      const expiresAt = input.now + (input.ttlMinutes ?? 1440) * 60000;
+      const expiresAt = input.now + ttlMinutes * 60000;
       for (let attempt = 0; attempt < 5; attempt++) {
         const code = generateInviteCode();
         const r = db
@@ -141,6 +145,13 @@ export function makeHouseholdRepo(db: Database.Database) {
           createdBy: number;
           guardianVersion: string | null;
         };
+        const creator = db
+          .prepare(
+            `SELECT 1 FROM household_members
+             WHERE household_id = ? AND user_id = ? AND member_role = 'manager' AND status = 'active'`,
+          )
+          .get(inv.householdId, inv.createdBy);
+        if (!creator) throw new HouseholdError('CONFLICT', '邀請碼已失效');
         const r = db
           .prepare(`INSERT INTO household_members (household_id, user_id, member_role) VALUES (?, ?, ?)`)
           .run(inv.householdId, input.userId, inv.memberRole);
@@ -188,6 +199,9 @@ export function makeHouseholdRepo(db: Database.Database) {
         db.prepare(
           `UPDATE household_members SET status = 'revoked', revoked_at = ?, revoked_by = ? WHERE id = ?`,
         ).run(new Date(input.now).toISOString(), input.actorUserId, target.id);
+        db.prepare(
+          `UPDATE household_invites SET expires_at = 0 WHERE created_by = ? AND household_id = ? AND used_at IS NULL`,
+        ).run(input.targetUserId, input.householdId);
         return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(target.id) as MemberRow;
       })();
     },

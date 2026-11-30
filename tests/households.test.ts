@@ -205,4 +205,55 @@ describe('HouseholdRepo invites and membership', () => {
     expect(results.filter((r) => !(r instanceof Error))).toHaveLength(1);
     expect(repo.members(hh)).toHaveLength(2);
   });
+
+  describe('stale privilege hardening', () => {
+    const bobManagerWithInvite = () => {
+      const a = invite('manager');
+      repo.redeemInvite({ code: a.code, userId: 2, now });
+      return invite('member', 2).code;
+    };
+
+    it('invite from a revoked manager is rejected', () => {
+      const code = bobManagerWithInvite();
+      repo.revokeMember({ householdId: hh, targetUserId: 2, actorUserId: 1, now });
+      const err = codeOf(() => repo.redeemInvite({ code, userId: 3, now }));
+      expect(err.code).toBe('CONFLICT');
+      expect(err.message).toBe('邀請碼已過期');
+      expect(repo.members(hh).some((m) => m.userId === 3)).toBe(false);
+    });
+
+    it('invite from a manager no longer active is rejected even if not expired', () => {
+      const code = bobManagerWithInvite();
+      db.prepare(`UPDATE household_members SET status='revoked' WHERE user_id=2`).run();
+      const err = codeOf(() => repo.redeemInvite({ code, userId: 3, now }));
+      expect(err.code).toBe('CONFLICT');
+      expect(err.message).toBe('邀請碼已失效');
+      expect(repo.members(hh).some((m) => m.userId === 3)).toBe(false);
+      const row = db.prepare(`SELECT used_at AS usedAt FROM household_invites WHERE code = ?`).get(code) as {
+        usedAt: string | null;
+      };
+      expect(row.usedAt).toBeNull();
+    });
+
+    it("revoking a member leaves other managers' invites valid", () => {
+      const { code } = invite('member');
+      const b = invite('member');
+      repo.redeemInvite({ code: b.code, userId: 2, now });
+      repo.revokeMember({ householdId: hh, targetUserId: 2, actorUserId: 1, now });
+      expect(repo.redeemInvite({ code, userId: 3, now }).userId).toBe(3);
+    });
+
+    it('ttl bounds', () => {
+      for (const ttlMinutes of [0, 10081, 1.5]) {
+        const err = codeOf(() => repo.createInvite({ householdId: hh, memberRole: 'member', createdBy: 1, now, ttlMinutes }));
+        expect(err.code).toBe('CONFLICT');
+        expect(err.message).toBe('邀請碼有效時間需在 1 分鐘到 7 天之間');
+      }
+      for (const ttlMinutes of [1, 10080]) {
+        expect(repo.createInvite({ householdId: hh, memberRole: 'member', createdBy: 1, now, ttlMinutes }).expiresAt).toBe(
+          now + ttlMinutes * 60000,
+        );
+      }
+    });
+  });
 });
