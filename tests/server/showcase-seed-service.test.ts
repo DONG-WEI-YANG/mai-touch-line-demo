@@ -40,6 +40,18 @@ vi.mock("../../src/server/db", () => ({
   createDevice: async (d: any) => { const id = nextId++; state.devices.push({ id, ...d }); return id; },
 }));
 
+// 家戶建置另有真 SQLite 測試(tests/showcase-scenarios.test.ts);這裡只測公設與語音解析。
+vi.mock("../../src/server/database/adapter", () => ({ dbManager: { getRawSqlite: () => ({}) } }));
+vi.mock("../../src/server/services/showcaseHouseholdSeed", () => ({
+  seedShowcaseHousehold: () => ({
+    communityId: 1,
+    householdId: 1,
+    managerUserId: 1,
+    memberUserId: 2,
+    childUserId: 3,
+  }),
+}));
+
 async function seed(opts?: { deactivateShadowing?: boolean }) {
   const { seedShowcase } = await import("../../src/server/services/showcaseSeed");
   return seedShowcase(opts);

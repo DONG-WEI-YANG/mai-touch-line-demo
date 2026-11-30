@@ -88,6 +88,28 @@ async function runIsolated() {
       throw new Error(`database initialization failed: ${initialized.stderr || initialized.stdout}`);
     }
 
+    // Showcase seed runs twice: the household rows must be idempotent.
+    for (let run = 1; run <= 2; run += 1) {
+      const seeded = spawnSync(process.execPath, [tsxCli, "scripts/seed-showcase.ts"], {
+        cwd: rootDir, env: isolatedEnv, encoding: "utf8", timeout: 60_000,
+      });
+      if (seeded.status !== 0) throw new Error(`showcase seed run ${run} failed: ${seeded.stderr || seeded.stdout}`);
+    }
+    const householdCheck = spawnSync(process.execPath, [tsxCli, "scripts/smoke-households-check.ts"], {
+      cwd: rootDir, env: isolatedEnv, encoding: "utf8", timeout: 60_000,
+    });
+    if (householdCheck.status !== 0) {
+      throw new Error(`household check failed: ${householdCheck.stderr || householdCheck.stdout}`);
+    }
+    const mineSummary = JSON.parse(householdCheck.stdout.trim().split("\n").pop());
+    assert(mineSummary.myRole === "manager", "seeded showcase resident is not the household manager");
+    assert(
+      JSON.stringify(mineSummary.roles) === JSON.stringify(["child", "manager", "member"]),
+      `households.mine did not return 3 members (manager, member, child): ${JSON.stringify(mineSummary.roles)}`,
+    );
+    assert(mineSummary.consentRequired === false, "seeded manager is still asked for consent");
+    console.log("[local-smoke] showcase household seed (idempotent) + households.mine 3 members PASS");
+
     server = spawn(process.execPath, [tsxCli, "src/server/index.ts"], {
       cwd: rootDir,
       env: isolatedEnv,

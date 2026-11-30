@@ -60,3 +60,27 @@ export const SHOWCASE_DEVICES: ShowcaseDeviceSeed[] = [
   { name: "電動窗簾", type: "curtain", status: "off" },
   { name: "玄關門鎖", type: "security", status: "off" },
 ];
+
+/** 示範社區與家戶(S1 家戶基礎)。管理者是上面的示範住戶,其餘兩位在這裡定義。 */
+export const SHOWCASE_COMMUNITY = {
+  code: "JR-DEMO",
+  name: "精銳示範社區",
+} as const;
+
+export const SHOWCASE_HOUSEHOLD_NAME = "王家";
+
+export const SHOWCASE_HOUSEHOLD_MEMBER = {
+  email: "showcase.member@demo.local",
+  openId: "showcase-household-member",
+  name: "王大明",
+  role: "resident",
+  tier: "Black",
+} as const;
+
+export const SHOWCASE_HOUSEHOLD_CHILD = {
+  email: "showcase.child@demo.local",
+  openId: "showcase-household-child",
+  name: "王小安",
+  role: "resident",
+  tier: "Black",
+} as const;
