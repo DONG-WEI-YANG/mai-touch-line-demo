@@ -173,6 +173,11 @@ export function makeHouseholdRepo(db: Database.Database) {
             `INSERT INTO consent_records (user_id, doc_key, version, action, acted_by, channel, created_at)
              VALUES (?, 'child_guardian', ?, 'accept', ?, 'web', ?)`,
           ).run(input.userId, inv.guardianVersion, inv.createdBy, input.now);
+          // A child always uses kid mode. Only this join path sets it, the child cannot turn it off.
+          db.prepare(
+            `INSERT INTO member_preferences (user_id, kid_mode) VALUES (?, 1)
+             ON CONFLICT(user_id) DO UPDATE SET kid_mode = 1, updated_at = CURRENT_TIMESTAMP`,
+          ).run(input.userId);
         }
         return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(Number(r.lastInsertRowid)) as MemberRow;
       })();

@@ -41,8 +41,8 @@ export type ShowcaseSeedResult = {
   resident: { id: number; email: string; created: boolean };
   amenities: { created: number; total: number };
   devices: { created: number; total: number };
-  /** 示範社區 JR-DEMO 與一戶(管理者、成員、兒童)。 */
-  household: ShowcaseHouseholdResult;
+  /** 示範社區 JR-DEMO 與一戶(管理者、成員、兒童);失敗時 ok=false 並附原因,其餘部分不受影響。 */
+  household: ({ ok: true } & ShowcaseHouseholdResult) | { ok: false; error: string };
   /** 每個語音關鍵字實際會訂到的公設。 */
   facilityCheck: ShowcaseFacilityCheck[];
   /** 被舊資料蓋住、演出來會顯示錯名稱的關鍵字。 */
@@ -99,13 +99,6 @@ export async function seedShowcase(
     await db.updateUser(residentId, { unitId: unit.id } as never);
   }
 
-  // ── 示範社區與家戶(S1):示範住戶當管理者,另有成員與兒童 ───────────────
-  const household = seedShowcaseHousehold(dbManager.getRawSqlite(), {
-    managerUserId: residentId,
-    unitId: unit.id,
-    now: Date.now(),
-  });
-
   // ── 公設 ────────────────────────────────────────────────────────────────
   let amenityRows = (await db.getAllAmenities()) as AmenityRow[];
   const showcaseAmenityIds = new Set<number>();
@@ -142,6 +135,22 @@ export async function seedShowcase(
       status: spec.status,
     });
     devicesCreated += 1;
+  }
+
+  // ── 示範社區與家戶(S1):示範住戶當管理者,另有成員與兒童 ───────────────
+  // 排在公設與設備之後:家戶建置失敗時,其餘展示資料照樣建好,失敗原因寫進回傳值。
+  let household: ShowcaseSeedResult["household"];
+  try {
+    household = {
+      ok: true,
+      ...seedShowcaseHousehold(dbManager.getRawSqlite(), {
+        managerUserId: residentId,
+        unitId: unit.id,
+        now: Date.now(),
+      }),
+    };
+  } catch (err) {
+    household = { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 
   // ── 驗證:語音實際會訂到哪一個公設 ──────────────────────────────────────

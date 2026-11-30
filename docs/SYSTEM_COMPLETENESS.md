@@ -58,13 +58,16 @@ Python NLP 不包含在目前 Node CI。本輪 `python -m pytest -q nlp-service 
 
 | 項目 | 結果 |
 |---|---|
-| Vitest | 131 個測試檔、921 項測試通過 |
+| Vitest | 132 個測試檔、954 項測試通過（含最終審查修正） |
 | TypeScript | `npm run type-check` 通過 |
 | ESLint | `npm run lint` 通過 |
 | Web 靜態輸出 | `npm run web:build` 通過 |
 | 隔離系統 smoke | 通過；新增種子連跑兩次與 `households.mine` 回傳 3 位成員（管理者、成員、兒童）且不需補同意 |
 
 - 法務文字是草案，等待法務審閱；版本字串為 `draft-2026-11-30`，標題皆標示「（草案，待法務審閱）」。`APP_PROFILE=production` 下，只要現行文件仍是 `draft-` 版本就擋下加入；正式環境須先發布非草案版本才能開放加入。
+- 法務文件與社區只能透過管理者 tRPC 程序建立：`households.publishLegalDocument`（發布文件版本，重複版本回 CONFLICT，生效時間不可早於現在 1 分鐘以上）、`households.createCommunity`（社區代碼重複回 CONFLICT），並以 `households.listCommunities` 查詢。目前沒有任何管理畫面。全新的正式資料庫在管理者呼叫這些程序之前，既沒有法務文件也沒有社區，因此無法加入家戶，`createHousehold` 也沒有可用的 `communityId`。
+- 示範種子只在某份文件完全沒有任何版本時才發布草案，不會蓋掉已發布的正式版本；`APP_PROFILE=production` 下完全不發布草案。種子的家戶建置排在公設與設備之後，失敗時其餘展示資料照常建立，失敗原因回報在 `household.ok=false` 與 `household.error`。
+- 加入後的同意也在伺服器端把關：有效且非兒童的成員若撤回或尚未同意最新版，`createInvite`、移除他人的 `revokeMember` 與 `updatePreferences` 回 PRECONDITION_FAILED；自行退出不受影響。兒童帳號不能自行同意或撤回（FORBIDDEN），兒童模式於兌換兒童邀請碼時開啟，偏好設定 API 不接受修改。
 - 本輪未部署任何環境，也未推送。
 - LINE 的家戶推播傳遞屬於後續子專案 S7，本輪沒有實作。
 - 家戶頁的瀏覽器操作驗收未進行；以上僅有單元、整合與 API 層 smoke。smoke 以路由 caller 驗證 `households.mine`，不是經 HTTP 以管理者登入，因為共用示範 token 對應固定使用者，個人 token 需設定 LINE。

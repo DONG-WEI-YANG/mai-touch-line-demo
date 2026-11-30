@@ -59,6 +59,11 @@ export function makeConsentRepo(db: Database.Database) {
 
     current,
 
+    /** True when any version of the document exists, effective or not. */
+    hasAnyVersion(docKey: DocKey): boolean {
+      return db.prepare(`SELECT 1 FROM legal_documents WHERE doc_key = ? LIMIT 1`).get(docKey) !== undefined;
+    },
+
     record(input: {
       userId: number;
       docKey: DocKey;
@@ -127,13 +132,15 @@ const DRAFT_DOCS: Array<{ docKey: DocKey; title: string; body: string }> = [
   },
 ];
 
-/** Publishes the draft legal copy (client spec 6.1-6.3). Safe to call repeatedly. */
+/**
+ * Publishes the draft legal copy (client spec 6.1-6.3) for each document that has no version at all,
+ * so a seed run never replaces a published document. Publishes nothing under APP_PROFILE=production.
+ * Safe to call repeatedly.
+ */
 export function seedDraftLegalDocuments(repo: ConsentRepo, now: number): void {
+  if (process.env.APP_PROFILE === 'production') return;
   for (const d of DRAFT_DOCS) {
-    try {
-      repo.publish({ ...d, version: DRAFT_LEGAL_VERSION, effectiveAt: now });
-    } catch (e) {
-      if (!String((e as { code?: string }).code ?? '').startsWith('SQLITE_CONSTRAINT')) throw e;
-    }
+    if (repo.hasAnyVersion(d.docKey)) continue;
+    repo.publish({ ...d, version: DRAFT_LEGAL_VERSION, effectiveAt: now });
   }
 }

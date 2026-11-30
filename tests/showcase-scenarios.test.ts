@@ -170,4 +170,42 @@ describe("seedShowcaseHousehold", () => {
     expect(consent.hasCurrent(1, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
     expect(consent.hasCurrent(r.memberUserId, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
   });
+
+  it("已有正式文件時不以草案覆蓋,同意紀錄記在現行正式版本", () => {
+    const db = freshDb();
+    const consent = makeConsentRepo(db);
+    for (const docKey of ["privacy_notice", "service_terms", "child_guardian"] as const) {
+      consent.publish({ docKey, version: "v1", title: "正式", body: "正式內文", effectiveAt: NOW - 1000 });
+    }
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    expect(count(db, "legal_documents")).toBe(3);
+    const versions = db.prepare(`SELECT DISTINCT version FROM consent_records`).all();
+    expect(versions).toEqual([{ version: "v1" }]);
+    expect(count(db, "consent_records")).toBe(5);
+    expect(consent.hasCurrent(r.memberUserId, JOIN_REQUIRED_DOCS, NOW)).toBe(true);
+  });
+
+  it("production 且沒有任何文件時不發布草案、不寫同意紀錄,也不丟錯", () => {
+    const saved = process.env.APP_PROFILE;
+    process.env.APP_PROFILE = "production";
+    try {
+      const db = freshDb();
+      const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+      expect(count(db, "legal_documents")).toBe(0);
+      expect(count(db, "consent_records")).toBe(0);
+      expect(makeHouseholdRepo(db).members(r.householdId).filter((m) => m.status === "active")).toHaveLength(3);
+    } finally {
+      if (saved === undefined) delete process.env.APP_PROFILE;
+      else process.env.APP_PROFILE = saved;
+    }
+  });
+
+  it("示範兒童與正式加入的兒童一樣開啟兒童模式", () => {
+    const db = freshDb();
+    const r = seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW });
+    seedShowcaseHousehold(db, { managerUserId: 1, unitId: 7, now: NOW + 1000 });
+    const repo = makeHouseholdRepo(db);
+    expect(repo.getPreferences(r.childUserId).kidMode).toBe(true);
+    expect(repo.getPreferences(r.memberUserId).kidMode).toBe(false);
+  });
 });

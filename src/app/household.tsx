@@ -10,6 +10,7 @@ import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 import { parseError } from "@/lib/error-utils";
 import { Alert } from "@/lib/alert";
+import { canGenerateInvite, canSubmitConsent, canSubmitJoin, consentBannerTitle } from "@/lib/household-consent-form";
 
 type DocKey = "privacy_notice" | "service_terms" | "child_guardian";
 type Role = "manager" | "member" | "child";
@@ -135,6 +136,7 @@ export default function HouseholdScreen() {
   const guardianDoc = docOf("child_guardian");
   const myRole = mine.data?.myRole ?? null;
   const isManager = myRole === "manager";
+  const isChild = myRole === "child";
   const consentRequired = !!mine.data?.consentRequired;
   const prefs = prefsQ.data;
 
@@ -164,9 +166,11 @@ export default function HouseholdScreen() {
   };
 
   const pending = redeem.isPending || accept.isPending || withdraw.isPending || createInvite.isPending || revoke.isPending || updatePrefs.isPending;
+  const consentInput = { privacyChecked: agreePrivacy, termsChecked: agreeTerms, hasPrivacyDoc: !!privacy, hasTermsDoc: !!terms, busy: pending };
 
   const join = async () => {
-    if (!privacy || !terms) return;
+    // The versions below are filled in automatically, so the ticked boxes are re-checked here too.
+    if (!privacy || !terms || !canSubmitJoin({ ...consentInput, code })) return;
     const ok = await run(
       () => redeem.mutateAsync({ code: code.trim().toUpperCase(), accepted: { privacy_notice: privacy.version, service_terms: terms.version } }),
       "已加入家戶",
@@ -175,7 +179,7 @@ export default function HouseholdScreen() {
   };
 
   const reaccept = async () => {
-    if (!privacy || !terms) return;
+    if (!privacy || !terms || !canSubmitConsent(consentInput)) return;
     const ok = await run(
       () => accept.mutateAsync({ accepted: [{ docKey: "privacy_notice", version: privacy.version }, { docKey: "service_terms", version: terms.version }] }),
       "已同意最新條款",
@@ -248,7 +252,7 @@ export default function HouseholdScreen() {
     </View>
   );
 
-  const consentForm = (cta: string, onSubmit: () => void) => (
+  const consentForm = (cta: string, onSubmit: () => void, canSubmit: boolean) => (
     <View>
       {!privacy || !terms ? (
         <Text style={{ color: colors.error }}>條款尚未正式發布，暫時無法加入或同意。</Text>
@@ -258,7 +262,7 @@ export default function HouseholdScreen() {
           <CheckRow checked={agreePrivacy} onChange={setAgreePrivacy} label={`我已閱讀並同意《${privacy.title}》`} />
           <LegalText doc={terms} />
           <CheckRow checked={agreeTerms} onChange={setAgreeTerms} label={`我已閱讀並同意《${terms.title}》`} />
-          <Btn label={cta} onPress={onSubmit} busy={pending} disabled={!agreePrivacy || !agreeTerms || (cta === "加入家戶" && code.trim().length !== 8)} />
+          <Btn label={cta} onPress={onSubmit} busy={pending} disabled={!canSubmit} />
         </>
       )}
     </View>
@@ -303,7 +307,7 @@ export default function HouseholdScreen() {
               placeholderTextColor={colors.muted}
               style={[s.input, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.background }]}
             />
-            {consentForm("加入家戶", join)}
+            {consentForm("加入家戶", join, canSubmitJoin({ ...consentInput, code }))}
           </View>
         )}
 
@@ -316,9 +320,9 @@ export default function HouseholdScreen() {
 
             {consentRequired && (
               <View style={[s.card, { borderColor: colors.warning, backgroundColor: colors.surface }]}>
-                <Text accessibilityRole="alert" style={[s.h2, { color: colors.warning }]}>條款已更新，請重新閱讀並同意</Text>
+                <Text accessibilityRole="alert" style={[s.h2, { color: colors.warning }]}>{consentBannerTitle(consentQ.data)}</Text>
                 <Text style={[s.small, { color: colors.muted, marginBottom: 12 }]}>同意前，邀請、移除成員與偏好設定暫時無法使用。</Text>
-                {consentForm("同意並繼續", reaccept)}
+                {consentForm("同意並繼續", reaccept, canSubmitConsent(consentInput))}
               </View>
             )}
 
@@ -361,7 +365,7 @@ export default function HouseholdScreen() {
                     <CheckRow checked={guardianOk} onChange={setGuardianOk} label="我是此兒童的法定代理人，已閱讀並同意上述兒童使用同意" disabled={!guardianDoc} />
                   </View>
                 )}
-                <Btn label="產生邀請碼" onPress={makeInvite} busy={createInvite.isPending} disabled={pending || consentRequired || (inviteRole === "child" && (!guardianOk || !guardianDoc))} />
+                <Btn label="產生邀請碼" onPress={makeInvite} busy={createInvite.isPending} disabled={consentRequired || !canGenerateInvite({ memberRole: inviteRole, guardianChecked: guardianOk, hasGuardianDoc: !!guardianDoc, busy: pending })} />
                 {invite && (
                   <View style={[s.inviteBox, { borderColor: colors.primary }]}>
                     <Text selectable accessibilityLabel={`邀請碼 ${invite.code}`} style={[s.inviteCode, { color: colors.primary }]}>{invite.code}</Text>
@@ -414,7 +418,24 @@ export default function HouseholdScreen() {
                   <Btn label="重新載入" tone="plain" onPress={() => void consentQ.refetch()} />
                 </View>
               )}
-              {(["privacy_notice", "service_terms"] as DocKey[]).map((k) => {
+              {isChild && (() => {
+                const st = status("child_guardian");
+                return (
+                  <View style={[s.memberRow, { borderColor: colors.border, flexDirection: "column", alignItems: "stretch" }]}>
+                    <Text style={[s.memberName, { color: colors.foreground }]}>{guardianDoc?.title ?? "兒童使用同意"}</Text>
+                    <Text style={[s.small, { color: colors.muted }]}>
+                      {st?.acceptedVersion ? `版本 ${st.acceptedVersion}${st.acceptedAt != null ? `（${formatIsoDay(st.acceptedAt)}）` : ""}` : "尚無同意紀錄"}
+                    </Text>
+                    <Text style={[s.small, { color: colors.muted }]}>由法定代理人同意</Text>
+                    {guardianDoc && (
+                      <TouchableOpacity accessibilityRole="link" onPress={() => setOpenDoc(openDoc === "child_guardian" ? null : "child_guardian")}>
+                        <Text style={{ color: colors.primary, marginTop: 4 }}>{openDoc === "child_guardian" ? "收合全文" : "閱讀全文"}</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                );
+              })()}
+              {!isChild && (["privacy_notice", "service_terms"] as DocKey[]).map((k) => {
                 const doc = docOf(k);
                 const st = status(k);
                 return (
@@ -432,8 +453,8 @@ export default function HouseholdScreen() {
                 );
               })}
               {readDocs}
-              <Btn label="撤回同意" tone="danger" disabled={pending} onPress={() => setConfirm({ kind: "withdraw" })} />
-              {confirm?.kind === "withdraw" && confirmBox("撤回後，家戶相關的推播與功能將停止，需重新同意才能再使用。確定撤回？", "確認撤回同意")}
+              {!isChild && <Btn label="撤回同意" tone="danger" disabled={pending} onPress={() => setConfirm({ kind: "withdraw" })} />}
+              {!isChild && confirm?.kind === "withdraw" && confirmBox("撤回後，家戶相關的推播與功能將停止，需重新同意才能再使用。確定撤回？", "確認撤回同意")}
             </View>
 
             <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>

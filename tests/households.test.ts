@@ -201,6 +201,17 @@ describe('HouseholdRepo invites and membership', () => {
     });
   });
 
+  it('redeeming a child invite turns kid mode on, a member invite does not', () => {
+    repo.updatePreferences(3, { quietStart: '21:00', quietEnd: '07:00' });
+    const { code } = repo.createInvite({
+      householdId: hh, memberRole: 'child', createdBy: 1, now, guardianConfirmed: true, guardianConsentVersion: 'v1',
+    });
+    repo.redeemInvite({ code, userId: 3, now });
+    expect(repo.getPreferences(3)).toMatchObject({ kidMode: true, quietStart: '21:00', quietEnd: '07:00' });
+    repo.redeemInvite({ code: invite().code, userId: 2, now });
+    expect(repo.getPreferences(2).kidMode).toBe(false);
+  });
+
   it('concurrent redeem yields one member', () => {
     const { code } = invite();
     const results = [2, 3].map((userId) => {
@@ -274,12 +285,19 @@ describe('householdsRouter', () => {
     consent.publish({ docKey, version, title: `${docKey} ${version}`, body: 'body', effectiveAt });
   const CUR = { privacy_notice: 'v1', service_terms: 'v1' };
   const savedProfile = process.env.APP_PROFILE;
+  const acceptCurrent = (userId: number) => {
+    for (const docKey of ['privacy_notice', 'service_terms'] as const) {
+      consent.record({ userId, docKey, version: consent.current(docKey, Date.now())!.version, action: 'accept', actedBy: userId, channel: 'web', now: t0 });
+    }
+  };
 
   beforeEach(() => {
     consent = makeConsentRepo(db);
     for (const k of ['privacy_notice', 'service_terms', 'child_guardian'] as const) publish(k, 'v1');
     hh = repo.createHousehold({ communityId, unitId: 101, name: 'A1', managerUserId: 1 });
     repo.createHousehold({ communityId, unitId: 102, name: 'B1', managerUserId: 4 });
+    // Both managers have accepted the current documents, as they would have on joining.
+    for (const userId of [1, 4]) acceptCurrent(userId);
     setHouseholdRepoForTests(repo);
     setConsentRepoForTests(consent, db);
   });
@@ -443,8 +461,9 @@ describe('householdsRouter', () => {
   });
 
   it('missing current document blocks joining in any profile', async () => {
-    db.prepare(`DELETE FROM legal_documents WHERE doc_key = 'service_terms'`).run();
+    // Invite first: once a document is missing, the manager's own consent is no longer current.
     const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+    db.prepare(`DELETE FROM legal_documents WHERE doc_key = 'service_terms'`).run();
     await expect(callerFor('resident', 2).redeemInvite({ code, accepted: CUR })).rejects.toMatchObject({
       code: 'PRECONDITION_FAILED', message: '條款尚未正式發布',
     });
@@ -452,9 +471,9 @@ describe('householdsRouter', () => {
   });
 
   it('draft blocks production', async () => {
+    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
     db.prepare(`DELETE FROM legal_documents`).run();
     for (const k of ['privacy_notice', 'service_terms', 'child_guardian'] as const) publish(k, 'draft-2026-11-30');
-    const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
     const draft = { privacy_notice: 'draft-2026-11-30', service_terms: 'draft-2026-11-30' };
     process.env.APP_PROFILE = 'production';
     await expect(callerFor('resident', 2).redeemInvite({ code, accepted: draft })).rejects.toMatchObject({
@@ -478,10 +497,233 @@ describe('householdsRouter', () => {
   it('preferences are self only and validated', async () => {
     const c = callerFor('resident', 1);
     expect((await c.preferences()).shareRecordsWithHousehold).toBe(false);
-    const p = await c.updatePreferences({ quietStart: '22:00', quietEnd: '07:00', kidMode: false });
+    const p = await c.updatePreferences({ quietStart: '22:00', quietEnd: '07:00' });
     expect(p).toMatchObject({ quietStart: '22:00', quietEnd: '07:00' });
     await expect(c.updatePreferences({ quietStart: '25:00' })).rejects.toMatchObject({ code: 'CONFLICT' });
-    await expect(c.updatePreferences({ kidMode: 'yes' } as any)).rejects.toThrow();
+    await expect(c.updatePreferences({ receiveHouseholdPush: 'yes' } as any)).rejects.toThrow();
     expect((await callerFor('resident', 2).preferences()).quietStart).toBeNull();
+  });
+
+  describe('consent gate after joining (F1)', () => {
+    const STALE = { code: 'PRECONDITION_FAILED', message: '請先閱讀並同意最新版個資告知與服務說明' };
+    const joinBob = async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+      await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+    };
+    const expectGated = async () => {
+      const alice = callerFor('resident', 1);
+      await expect(alice.createInvite({ memberRole: 'manager' })).rejects.toMatchObject(STALE);
+      await expect(alice.updatePreferences({ shareRecordsWithHousehold: true })).rejects.toMatchObject(STALE);
+      await expect(alice.revokeMember({ targetUserId: 2 })).rejects.toMatchObject(STALE);
+      expect(repo.activeMembership(2)).not.toBeNull();
+      expect(repo.getPreferences(1).shareRecordsWithHousehold).toBe(false);
+    };
+    const expectOpen = async () => {
+      const alice = callerFor('resident', 1);
+      expect((await alice.createInvite({ memberRole: 'manager' })).code).toHaveLength(8);
+      expect((await alice.updatePreferences({ shareRecordsWithHousehold: true })).shareRecordsWithHousehold).toBe(true);
+      expect((await alice.revokeMember({ targetUserId: 2 })).status).toBe('revoked');
+    };
+
+    it('withdrawing blocks invite, sharing and revoking until accepted again', async () => {
+      await joinBob();
+      await callerFor('resident', 1).withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] });
+      await expectGated();
+      // Reads and the consent procedures themselves stay open.
+      const alice = callerFor('resident', 1);
+      expect((await alice.mine()).consentRequired).toBe(true);
+      expect(await alice.preferences()).toMatchObject({ shareRecordsWithHousehold: false });
+      expect(await alice.legalDocuments()).toHaveLength(3);
+      await alice.acceptConsent({
+        accepted: [{ docKey: 'privacy_notice', version: 'v1' }, { docKey: 'service_terms', version: 'v1' }],
+      });
+      const st = await alice.consentStatus();
+      for (const k of ['privacy_notice', 'service_terms']) {
+        expect(st.find((s) => s.docKey === k)).toMatchObject({ withdrawn: false, upToDate: true });
+      }
+      await expectOpen();
+    });
+
+    it('withdrawing one document is enough to block', async () => {
+      await joinBob();
+      await callerFor('resident', 1).withdrawConsent({ docKeys: ['service_terms'] });
+      await expectGated();
+    });
+
+    it('self-leave still works after withdrawing', async () => {
+      await joinBob();
+      await callerFor('resident', 2).withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] });
+      expect((await callerFor('resident', 2).revokeMember({ targetUserId: 2 })).status).toBe('revoked');
+      expect(repo.activeMembership(2)).toBeNull();
+    });
+
+    it('a newer document version blocks the same calls', async () => {
+      await joinBob();
+      publish('privacy_notice', 'v2', t0 - 1000);
+      await expectGated();
+      await callerFor('resident', 1).acceptConsent({ accepted: [{ docKey: 'privacy_notice', version: 'v2' }] });
+      await expectOpen();
+    });
+
+    it('a caller with no household is not blocked by the gate', async () => {
+      expect(rowsFor(3)).toBe(0);
+      expect((await callerFor('resident', 3).updatePreferences({ quietStart: '22:00' })).quietStart).toBe('22:00');
+      await expect(callerFor('resident', 3).createInvite({ memberRole: 'member' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+  });
+
+  describe('child consent is managed by the guardian (F3)', () => {
+    const joinKid = async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'child', guardianConfirmed: true });
+      await callerFor('resident', 3).redeemInvite({ code, accepted: { privacy_notice: '', service_terms: '' } });
+    };
+    const CHILD_FORBIDDEN = { code: 'FORBIDDEN', message: '兒童帳號的同意由法定代理人管理' };
+
+    it('a child cannot withdraw consent', async () => {
+      await joinKid();
+      await expect(
+        callerFor('resident', 3).withdrawConsent({ docKeys: ['privacy_notice', 'service_terms'] }),
+      ).rejects.toMatchObject(CHILD_FORBIDDEN);
+      const n = (db.prepare(`SELECT COUNT(*) AS n FROM consent_records WHERE user_id = 3 AND action = 'withdraw'`).get() as { n: number }).n;
+      expect(n).toBe(0);
+    });
+
+    it('a child cannot accept consent', async () => {
+      await joinKid();
+      await expect(
+        callerFor('resident', 3).acceptConsent({ accepted: [{ docKey: 'privacy_notice', version: 'v1' }] }),
+      ).rejects.toMatchObject(CHILD_FORBIDDEN);
+      expect(rowsFor(3)).toBe(1);
+    });
+
+    it('the child keeps using preferences without accepting', async () => {
+      await joinKid();
+      expect((await callerFor('resident', 3).updatePreferences({ receiveHouseholdPush: false })).receiveHouseholdPush).toBe(false);
+    });
+  });
+
+  describe('kidMode is set on join only (F6)', () => {
+    it('a child redeem turns kidMode on and the child cannot turn it off', async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'child', guardianConfirmed: true });
+      await callerFor('resident', 3).redeemInvite({ code, accepted: { privacy_notice: '', service_terms: '' } });
+      expect(repo.getPreferences(3).kidMode).toBe(true);
+      await callerFor('resident', 3).updatePreferences({ kidMode: false } as any).catch(() => undefined);
+      expect(repo.getPreferences(3).kidMode).toBe(true);
+      expect((await callerFor('resident', 3).preferences()).kidMode).toBe(true);
+    });
+
+    it('a non-child redeem leaves kidMode off', async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+      await callerFor('resident', 2).redeemInvite({ code, accepted: CUR });
+      expect(repo.getPreferences(2).kidMode).toBe(false);
+    });
+  });
+
+  describe('admin legal documents and communities (F4)', () => {
+    const doc = (over: Record<string, unknown> = {}) => ({
+      docKey: 'privacy_notice' as const,
+      version: 'r2026.12',
+      title: '個人資料告知事項',
+      body: '正式內文',
+      ...over,
+    });
+
+    it('residents and logistics cannot publish documents or create communities', async () => {
+      for (const c of [callerFor('resident', 1), callerFor('logistics', 9)]) {
+        await expect(c.publishLegalDocument(doc())).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        await expect(c.createCommunity({ code: 'NEW-1', name: '新社區' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      }
+      expect(consent.current('privacy_notice', Date.now())?.version).toBe('v1');
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM communities`).get() as { n: number }).n).toBe(1);
+    });
+
+    it('publishLegalDocument validates input, rejects duplicates and past dates', async () => {
+      const admin = callerFor('admin', 9);
+      const r = await admin.publishLegalDocument(doc());
+      expect(r.docKey).toBe('privacy_notice');
+      expect(r.version).toBe('r2026.12');
+      expect(Math.abs(r.effectiveAt - Date.now())).toBeLessThan(5000);
+      expect(consent.current('privacy_notice', Date.now() + 1)?.version).toBe('r2026.12');
+      await expect(admin.publishLegalDocument(doc())).rejects.toMatchObject({ code: 'CONFLICT', message: '此版本已存在' });
+      await expect(admin.publishLegalDocument(doc({ version: 'r2', effectiveAt: Date.now() - 120000 }))).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+      for (const bad of [{ version: '' }, { version: 'v 1' }, { version: 'x'.repeat(65) }, { title: '' }, { title: 'x'.repeat(201) }, { body: '' }, { body: 'x'.repeat(20001) }, { docKey: 'other' }]) {
+        await expect(admin.publishLegalDocument(doc(bad) as any)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+      }
+      const future = Date.now() + 86400000;
+      expect((await admin.publishLegalDocument(doc({ version: 'r3', effectiveAt: future }))).effectiveAt).toBe(future);
+    });
+
+    it('an admin-published version is the one a later join requires', async () => {
+      const { code } = await callerFor('resident', 1).createInvite({ memberRole: 'member' });
+      db.prepare(`DELETE FROM legal_documents`).run();
+      const admin = callerFor('admin', 9);
+      for (const docKey of ['privacy_notice', 'service_terms'] as const) {
+        await admin.publishLegalDocument(doc({ docKey, version: 'v1' }));
+      }
+      await expect(
+        callerFor('resident', 2).redeemInvite({ code, accepted: { privacy_notice: 'draft-2026-11-30', service_terms: 'v1' } }),
+      ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED', message: '請先閱讀並同意最新版個資告知與服務說明' });
+      expect((await callerFor('resident', 2).redeemInvite({ code, accepted: CUR })).userId).toBe(2);
+    });
+
+    it('createCommunity and listCommunities', async () => {
+      const admin = callerFor('admin', 9);
+      const { id } = await admin.createCommunity({ code: 'JR-2', name: '第二社區' });
+      expect(id).toBeGreaterThan(communityId);
+      await expect(admin.createCommunity({ code: 'JR-2', name: '重複' })).rejects.toMatchObject({ code: 'CONFLICT', message: '社區代碼已存在' });
+      for (const bad of [{ code: 'J', name: 'x' }, { code: 'jr-3', name: 'x' }, { code: 'X'.repeat(33), name: 'x' }, { code: 'JR-3', name: '' }, { code: 'JR-3', name: 'x'.repeat(101) }]) {
+        await expect(admin.createCommunity(bad)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+      }
+      const rows = await callerFor('logistics', 9).listCommunities();
+      expect(rows).toEqual([
+        { id: communityId, code: 'MAI', name: 'Mai Community' },
+        { id, code: 'JR-2', name: '第二社區' },
+      ]);
+      await expect(callerFor('resident', 1).listCommunities()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+
+    it('production with released documents: joining works end to end', async () => {
+      db.prepare(`DELETE FROM legal_documents`).run();
+      process.env.APP_PROFILE = 'production';
+      const admin = callerFor('admin', 9);
+      const released = { privacy_notice: '2026.12-r1', service_terms: '2026.12-r1' };
+      for (const docKey of ['privacy_notice', 'service_terms', 'child_guardian'] as const) {
+        await admin.publishLegalDocument(doc({ docKey, version: '2026.12-r1' }));
+      }
+      const { id: newCommunity } = await admin.createCommunity({ code: 'PROD-1', name: '正式社區' });
+      await admin.createHousehold({ communityId: newCommunity, unitId: 1, name: 'P1', managerUserId: 2 });
+      const bob = callerFor('resident', 2);
+      expect((await bob.mine()).consentRequired).toBe(true);
+      await expect(bob.createInvite({ memberRole: 'member' })).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+      await bob.acceptConsent({
+        accepted: [{ docKey: 'privacy_notice', version: '2026.12-r1' }, { docKey: 'service_terms', version: '2026.12-r1' }],
+      });
+      const { code } = await bob.createInvite({ memberRole: 'member' });
+      expect((await callerFor('resident', 3).redeemInvite({ code, accepted: released })).memberRole).toBe('member');
+      const mine = await callerFor('resident', 3).mine();
+      expect(mine.consentRequired).toBe(false);
+      expect(mine.members).toHaveLength(2);
+    });
+  });
+
+  describe('createHousehold manager checks (S2)', () => {
+    it('rejects a non-resident manager and an unknown user', async () => {
+      const admin = callerFor('admin', 9);
+      await expect(admin.createHousehold({ communityId, unitId: 201, name: 'X', managerUserId: 9 })).rejects.toMatchObject({
+        code: 'BAD_REQUEST', message: '家戶管理者必須是住戶帳號',
+      });
+      await expect(admin.createHousehold({ communityId, unitId: 201, name: 'X', managerUserId: 999 })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM households`).get() as { n: number }).n).toBe(2);
+    });
+  });
+
+  describe('consent mutations map storage errors (S1)', () => {
+    it('a constraint failure is a mapped CONFLICT, not a 500', async () => {
+      const constraint = () => { throw Object.assign(new Error('CHECK constraint failed'), { code: 'SQLITE_CONSTRAINT_CHECK' }); };
+      setConsentRepoForTests({ ...consent, record: constraint } as ConsentRepo, db);
+      const alice = callerFor('resident', 1);
+      await expect(alice.acceptConsent({ accepted: [{ docKey: 'privacy_notice', version: 'v1' }] })).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(alice.withdrawConsent({ docKeys: ['privacy_notice'] })).rejects.toMatchObject({ code: 'CONFLICT' });
+    });
   });
 });

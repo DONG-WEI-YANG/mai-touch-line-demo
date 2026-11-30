@@ -6,6 +6,7 @@
  * 同意紀錄以 (user, doc) 是否已有 accept 判斷,重跑不會多出任何一列。
  *
  * 法務文字是草案(draft-),production 下會擋加入;示範環境不受影響。
+ * 草案只在該份文件完全沒有任何版本時發布,不會蓋掉已發布的正式版本;production 下完全不發布。
  */
 import type Database from "better-sqlite3";
 
@@ -87,16 +88,22 @@ export function seedShowcaseHousehold(
     const hasAccepted = db.prepare(
       `SELECT 1 FROM consent_records WHERE user_id = ? AND doc_key = ? AND action = 'accept'`,
     );
+    // 沒有現行文件(production 下不發布草案)時略過該份,不丟錯。
     const accept = (userId: number, docKey: DocKey, actedBy: number) => {
       if (hasAccepted.get(userId, docKey)) return;
       const version = consent.current(docKey, input.now)?.version;
-      if (!version) throw new Error(`示範資料缺少法務文件 ${docKey}`);
+      if (!version) return;
       consent.record({ userId, docKey, version, action: "accept", actedBy, channel: "admin", now: input.now });
     };
     for (const userId of [input.managerUserId, memberUserId]) {
       for (const docKey of JOIN_REQUIRED_DOCS) accept(userId, docKey, userId);
     }
     accept(childUserId, "child_guardian", input.managerUserId);
+
+    // 與兌換兒童邀請碼相同:兒童一律開啟兒童模式。
+    if (!households.getPreferences(childUserId).kidMode) {
+      households.updatePreferences(childUserId, { kidMode: true });
+    }
 
     return { communityId, householdId, managerUserId: input.managerUserId, memberUserId, childUserId };
   })();

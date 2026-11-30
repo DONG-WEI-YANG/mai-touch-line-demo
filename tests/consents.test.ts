@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import {
@@ -32,6 +32,12 @@ beforeEach(() => {
     db.prepare(stmt).run();
   }
   repo = makeConsentRepo(db);
+});
+
+const savedProfile = process.env.APP_PROFILE;
+afterEach(() => {
+  if (savedProfile === undefined) delete process.env.APP_PROFILE;
+  else process.env.APP_PROFILE = savedProfile;
 });
 
 describe('ConsentRepo', () => {
@@ -95,5 +101,28 @@ describe('ConsentRepo', () => {
       expect(r.title.endsWith('（草案，待法務審閱）')).toBe(true);
     }
     expect(repo.current('privacy_notice', now)?.body).toContain('[蒐集主體名稱]');
+  });
+
+  it('seedDraftLegalDocuments never replaces a published document', () => {
+    repo.publish(doc('v1', now - 1000));
+    seedDraftLegalDocuments(repo, now);
+    seedDraftLegalDocuments(repo, now + 5000);
+    expect(repo.current('privacy_notice', now + 10000)?.version).toBe('v1');
+    expect(repo.current('service_terms', now + 10000)?.version).toBe('draft-2026-11-30');
+    expect(repo.current('child_guardian', now + 10000)?.version).toBe('draft-2026-11-30');
+    const { n } = db.prepare(`SELECT COUNT(*) AS n FROM legal_documents`).get() as { n: number };
+    expect(n).toBe(3);
+  });
+
+  it('seedDraftLegalDocuments publishes nothing under production', () => {
+    process.env.APP_PROFILE = 'production';
+    seedDraftLegalDocuments(repo, now);
+    const { n } = db.prepare(`SELECT COUNT(*) AS n FROM legal_documents`).get() as { n: number };
+    expect(n).toBe(0);
+  });
+
+  it('seedDraftLegalDocuments surfaces unexpected publish failures', () => {
+    const broken = { ...repo, publish: () => { throw Object.assign(new Error('boom'), { code: 'SQLITE_CONSTRAINT_CHECK' }); } } as ConsentRepo;
+    expect(() => seedDraftLegalDocuments(broken, now)).toThrow('boom');
   });
 });
