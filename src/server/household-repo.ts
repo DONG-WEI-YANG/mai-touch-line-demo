@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type Database from 'better-sqlite3';
 import type { MemberRole } from '../shared/household-types';
 
@@ -13,6 +14,24 @@ export type MemberRow = {
   joinedAt: string;
   revokedAt: string | null;
 };
+
+export class HouseholdError extends Error {
+  constructor(
+    public readonly code: 'NOT_FOUND' | 'CONFLICT' | 'FORBIDDEN',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HouseholdError';
+  }
+}
+
+const INVITE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+function generateInviteCode(): string {
+  let code = '';
+  for (let i = 0; i < 8; i++) code += INVITE_ALPHABET[crypto.randomInt(INVITE_ALPHABET.length)];
+  return code;
+}
 
 const MEMBER_SELECT = `
   SELECT m.id, m.household_id AS householdId, m.user_id AS userId, u.name AS userName,
@@ -51,6 +70,105 @@ export function makeHouseholdRepo(db: Database.Database) {
         .prepare(`${MEMBER_SELECT} WHERE m.user_id = ? AND m.status = 'active'`)
         .get(userId) as MemberRow | undefined;
       return row ?? null;
+    },
+
+    createInvite(input: {
+      householdId: number;
+      memberRole: MemberRole;
+      createdBy: number;
+      now: number;
+      ttlMinutes?: number;
+    }): { code: string; expiresAt: number } {
+      const actor = db
+        .prepare(
+          `SELECT member_role AS memberRole FROM household_members
+           WHERE household_id = ? AND user_id = ? AND status = 'active'`,
+        )
+        .get(input.householdId, input.createdBy) as { memberRole: MemberRole } | undefined;
+      if (actor?.memberRole !== 'manager') {
+        throw new HouseholdError('FORBIDDEN', '只有家戶管理者可以建立邀請碼');
+      }
+      const expiresAt = input.now + (input.ttlMinutes ?? 1440) * 60000;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const code = generateInviteCode();
+        const r = db
+          .prepare(
+            `INSERT OR IGNORE INTO household_invites (code, household_id, member_role, created_by, expires_at)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(code, input.householdId, input.memberRole, input.createdBy, expiresAt);
+        if (r.changes === 1) return { code, expiresAt };
+      }
+      throw new HouseholdError('CONFLICT', '無法產生邀請碼，請重試');
+    },
+
+    redeemInvite(input: { code: string; userId: number; now: number }): MemberRow {
+      return db.transaction(() => {
+        const claim = db
+          .prepare(
+            `UPDATE household_invites SET used_by = ?, used_at = ?
+             WHERE code = ? AND used_at IS NULL AND expires_at > ?`,
+          )
+          .run(input.userId, new Date(input.now).toISOString(), input.code, input.now);
+        if (claim.changes !== 1) {
+          const inv = db
+            .prepare(`SELECT used_at AS usedAt FROM household_invites WHERE code = ?`)
+            .get(input.code) as { usedAt: string | null } | undefined;
+          if (!inv) throw new HouseholdError('NOT_FOUND', '邀請碼不存在');
+          if (inv.usedAt) throw new HouseholdError('CONFLICT', '邀請碼已使用');
+          throw new HouseholdError('CONFLICT', '邀請碼已過期');
+        }
+        // Throwing below rolls back the claim, so a failed join does not burn the code.
+        const existing = db
+          .prepare(`SELECT 1 FROM household_members WHERE user_id = ? AND status = 'active'`)
+          .get(input.userId);
+        if (existing) throw new HouseholdError('CONFLICT', '已加入其他家戶，請先退出');
+        const inv = db
+          .prepare(`SELECT household_id AS householdId, member_role AS memberRole FROM household_invites WHERE code = ?`)
+          .get(input.code) as { householdId: number; memberRole: MemberRole };
+        const r = db
+          .prepare(`INSERT INTO household_members (household_id, user_id, member_role) VALUES (?, ?, ?)`)
+          .run(inv.householdId, input.userId, inv.memberRole);
+        return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(Number(r.lastInsertRowid)) as MemberRow;
+      })();
+    },
+
+    revokeMember(input: {
+      householdId: number;
+      targetUserId: number;
+      actorUserId: number;
+      now: number;
+    }): MemberRow {
+      return db.transaction(() => {
+        if (input.actorUserId !== input.targetUserId) {
+          const actor = db
+            .prepare(
+              `SELECT member_role AS memberRole FROM household_members
+               WHERE household_id = ? AND user_id = ? AND status = 'active'`,
+            )
+            .get(input.householdId, input.actorUserId) as { memberRole: MemberRole } | undefined;
+          if (actor?.memberRole !== 'manager') {
+            throw new HouseholdError('FORBIDDEN', '只有家戶管理者可以移除成員');
+          }
+        }
+        const target = db
+          .prepare(`${MEMBER_SELECT} WHERE m.household_id = ? AND m.user_id = ? AND m.status = 'active'`)
+          .get(input.householdId, input.targetUserId) as MemberRow | undefined;
+        if (!target) throw new HouseholdError('NOT_FOUND', '找不到此家戶成員');
+        if (target.memberRole === 'manager') {
+          const { n } = db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM household_members
+               WHERE household_id = ? AND member_role = 'manager' AND status = 'active'`,
+            )
+            .get(input.householdId) as { n: number };
+          if (n <= 1) throw new HouseholdError('CONFLICT', '家戶至少需保留一位管理者');
+        }
+        db.prepare(
+          `UPDATE household_members SET status = 'revoked', revoked_at = ?, revoked_by = ? WHERE id = ?`,
+        ).run(new Date(input.now).toISOString(), input.actorUserId, target.id);
+        return db.prepare(`${MEMBER_SELECT} WHERE m.id = ?`).get(target.id) as MemberRow;
+      })();
     },
 
     members(householdId: number): MemberRow[] {

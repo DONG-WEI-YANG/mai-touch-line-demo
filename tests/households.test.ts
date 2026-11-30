@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import Database from 'better-sqlite3';
 import fs from 'fs';
-import { makeHouseholdRepo, type HouseholdRepo } from '../src/server/household-repo';
+import { makeHouseholdRepo, HouseholdError, type HouseholdRepo } from '../src/server/household-repo';
 
 const SQL_021 = fs.readFileSync('migrations/sqlite/0021_households.sql', 'utf8');
 
@@ -49,5 +49,128 @@ describe('HouseholdRepo', () => {
     ).toThrow();
     const count = db.prepare(`SELECT COUNT(*) AS n FROM households`).get() as { n: number };
     expect(count.n).toBe(1);
+  });
+});
+
+describe('HouseholdRepo invites and membership', () => {
+  const now = Date.UTC(2026, 10, 25, 2, 0);
+  let hh: number;
+
+  beforeEach(() => {
+    hh = repo.createHousehold({ communityId, unitId: 101, name: 'A1', managerUserId: 1 });
+  });
+
+  const invite = (memberRole: 'manager' | 'member' | 'child' = 'member', createdBy = 1) =>
+    repo.createInvite({ householdId: hh, memberRole, createdBy, now });
+
+  const codeOf = (fn: () => unknown) => {
+    try {
+      fn();
+    } catch (e) {
+      return e as HouseholdError;
+    }
+    throw new Error('expected throw');
+  };
+
+  it('manager invites, Bob redeems as member', () => {
+    const { code, expiresAt } = invite();
+    expect(code).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
+    expect(expiresAt).toBe(now + 1440 * 60000);
+    const row = repo.redeemInvite({ code, userId: 2, now });
+    expect(row.memberRole).toBe('member');
+    expect(repo.members(hh).filter((m) => m.status === 'active')).toHaveLength(2);
+  });
+
+  it('invite single-use', () => {
+    const { code } = invite();
+    repo.redeemInvite({ code, userId: 2, now });
+    const err = codeOf(() => repo.redeemInvite({ code, userId: 3, now }));
+    expect(err.code).toBe('CONFLICT');
+    expect(err.message).toBe('邀請碼已使用');
+  });
+
+  it('expired invite', () => {
+    const { code } = invite();
+    const err = codeOf(() => repo.redeemInvite({ code, userId: 2, now: now + 1441 * 60000 }));
+    expect(err.code).toBe('CONFLICT');
+    expect(err.message).toBe('邀請碼已過期');
+  });
+
+  it('unknown code', () => {
+    const err = codeOf(() => repo.redeemInvite({ code: 'ZZZZZZZZ', userId: 2, now }));
+    expect(err.code).toBe('NOT_FOUND');
+    expect(err.message).toBe('邀請碼不存在');
+  });
+
+  it('already in another household', () => {
+    repo.createHousehold({ communityId, unitId: 102, name: 'B1', managerUserId: 4 });
+    const { code } = invite();
+    const err = codeOf(() => repo.redeemInvite({ code, userId: 4, now }));
+    expect(err.code).toBe('CONFLICT');
+    expect(err.message).toBe('已加入其他家戶，請先退出');
+    // the failed attempt must not consume the code
+    expect(repo.redeemInvite({ code, userId: 2, now }).userId).toBe(2);
+  });
+
+  it('non-manager cannot invite', () => {
+    const { code } = invite();
+    repo.redeemInvite({ code, userId: 2, now });
+    const err = codeOf(() => invite('member', 2));
+    expect(err.code).toBe('FORBIDDEN');
+  });
+
+  it('manager invite is allowed', () => {
+    const { code } = invite('manager');
+    expect(repo.redeemInvite({ code, userId: 2, now }).memberRole).toBe('manager');
+  });
+
+  it('member leaves self', () => {
+    repo.redeemInvite({ code: invite().code, userId: 2, now });
+    const row = repo.revokeMember({ householdId: hh, targetUserId: 2, actorUserId: 2, now });
+    expect(row.status).toBe('revoked');
+    expect(row.revokedAt).not.toBeNull();
+    expect(repo.members(hh).some((m) => m.userId === 2)).toBe(true);
+    expect(repo.activeMembership(2)).toBeNull();
+  });
+
+  it('member cannot revoke others, manager can', () => {
+    repo.redeemInvite({ code: invite().code, userId: 2, now });
+    repo.redeemInvite({ code: invite().code, userId: 3, now });
+    const err = codeOf(() =>
+      repo.revokeMember({ householdId: hh, targetUserId: 3, actorUserId: 2, now }),
+    );
+    expect(err.code).toBe('FORBIDDEN');
+    const row = repo.revokeMember({ householdId: hh, targetUserId: 3, actorUserId: 1, now });
+    expect(row.status).toBe('revoked');
+  });
+
+  it('last manager cannot leave or be revoked', () => {
+    const err = codeOf(() =>
+      repo.revokeMember({ householdId: hh, targetUserId: 1, actorUserId: 1, now }),
+    );
+    expect(err.code).toBe('CONFLICT');
+    expect(err.message).toBe('家戶至少需保留一位管理者');
+    expect(repo.activeMembership(1)).not.toBeNull();
+  });
+
+  it('revoked user can rejoin via new invite', () => {
+    repo.redeemInvite({ code: invite().code, userId: 2, now });
+    repo.revokeMember({ householdId: hh, targetUserId: 2, actorUserId: 2, now });
+    repo.redeemInvite({ code: invite().code, userId: 2, now });
+    expect(repo.activeMembership(2)?.status).toBe('active');
+    expect(repo.members(hh).filter((m) => m.userId === 2)).toHaveLength(2);
+  });
+
+  it('concurrent redeem yields one member', () => {
+    const { code } = invite();
+    const results = [2, 3].map((userId) => {
+      try {
+        return repo.redeemInvite({ code, userId, now });
+      } catch (e) {
+        return e;
+      }
+    });
+    expect(results.filter((r) => !(r instanceof Error))).toHaveLength(1);
+    expect(repo.members(hh)).toHaveLength(2);
   });
 });
