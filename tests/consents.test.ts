@@ -66,6 +66,16 @@ describe('ConsentRepo', () => {
     expect(n).toBe(2);
   });
 
+  it('status reports when the current acceptance was recorded', () => {
+    repo.publish(doc('v1', now - 1000));
+    const at = (): number | null => repo.status(1, now).find((x) => x.docKey === 'privacy_notice')!.acceptedAt;
+    expect(at()).toBeNull();
+    accept('v1');
+    expect(at()).toBe(now);
+    accept('v1', 'withdraw');
+    expect(at()).toBeNull();
+  });
+
   it('duplicate publish rejected', () => {
     repo.publish(doc('v1', now));
     expect(() => repo.publish(doc('v1', now + 5))).toThrow();

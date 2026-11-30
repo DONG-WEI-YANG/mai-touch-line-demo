@@ -12,6 +12,8 @@ export type ConsentStatus = {
   docKey: DocKey;
   currentVersion: string | null;
   acceptedVersion: string | null;
+  /** ms timestamp of the latest accept row, null when none or the latest row is a withdraw. */
+  acceptedAt: number | null;
   upToDate: boolean;
   withdrawn: boolean;
 };

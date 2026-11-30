@@ -15,10 +15,10 @@ export function makeConsentRepo(db: Database.Database) {
   const latestRow = (userId: number, docKey: DocKey) =>
     db
       .prepare(
-        `SELECT action, version FROM consent_records
+        `SELECT action, version, created_at AS createdAt FROM consent_records
          WHERE user_id = ? AND doc_key = ? ORDER BY id DESC LIMIT 1`,
       )
-      .get(userId, docKey) as { action: ConsentAction; version: string } | undefined;
+      .get(userId, docKey) as { action: ConsentAction; version: string; createdAt: number } | undefined;
 
   const current = (docKey: DocKey, now: number): LegalDoc | null =>
     (db
@@ -38,6 +38,7 @@ export function makeConsentRepo(db: Database.Database) {
         docKey,
         currentVersion,
         acceptedVersion,
+        acceptedAt: last?.action === 'accept' ? last.createdAt : null,
         upToDate: currentVersion !== null && acceptedVersion === currentVersion,
         withdrawn,
       };

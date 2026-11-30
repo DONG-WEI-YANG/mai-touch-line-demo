@@ -35,6 +35,11 @@ function formatDay(value: string): string {
   return d.toLocaleDateString("zh-TW", { timeZone: "Asia/Taipei" });
 }
 
+/** Taipei calendar date, YYYY-MM-DD. */
+function formatIsoDay(ms: number): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+}
+
 function LegalText({ doc }: { doc: LegalDoc }) {
   const colors = useColors();
   return (
@@ -418,7 +423,7 @@ export default function HouseholdScreen() {
                   <View key={k} style={[s.memberRow, { borderColor: colors.border, flexDirection: "column", alignItems: "stretch" }]}>
                     <Text style={[s.memberName, { color: colors.foreground }]}>{doc?.title ?? (k === "privacy_notice" ? "個人資料告知事項" : "服務使用說明")}</Text>
                     <Text style={[s.small, { color: colors.muted }]}>
-                      {st?.withdrawn ? "已撤回同意" : st?.acceptedVersion ? `已同意版本 ${st.acceptedVersion}${st.upToDate ? "" : "（有新版本）"}` : "尚未同意"}
+                      {st?.withdrawn ? "已撤回同意" : st?.acceptedVersion ? `已同意版本 ${st.acceptedVersion}${st.acceptedAt != null ? `（${formatIsoDay(st.acceptedAt)}）` : ""}${st.upToDate ? "" : "（有新版本）"}` : "尚未同意"}
                     </Text>
                     {doc && (
                       <TouchableOpacity accessibilityRole="link" onPress={() => setOpenDoc(openDoc === k ? null : k)}>
